@@ -1,18 +1,47 @@
 ---
 name: suiji-note
-description: 连接随记 HTTP MCP，读取、搜索和管理本地笔记。写入前展示具体改动并取得用户确认；多步任务持续携带 Surface ID 复用同一提示。
+description: 自动发现本机随记 MCP；已有授权直接复用，无凭据时经 DSH 用户批准领取并私密缓存同一个共享 Token。写入前仍须展示具体改动并取得确认，多步任务复用 Surface。
 ---
 
 # 随记 MCP
 
 随记保存本地 Markdown 笔记，HTTP MCP 提供读写工具和任务提示。
 
-## 连接与工具发现
+## 自动连接与工具发现
 
-1. 从随记设置页「外部连接」取得当前地址和 Token。不要猜测端口、Token，也不要将 Token 写入文件或日志。
-2. 仅连接用户本机的 `127.0.0.1`，携带 `Authorization: Bearer <TOKEN>` 和 `Content-Type: application/json`。
-3. 发送 MCP `initialize`（协议版本 `2025-06-18`），再发送 `notifications/initialized`。
-4. 调用 `tools/list`，按返回的工具参数使用。不要依赖旧版本的工具清单。
+随记只管理一个共享 MCP Token，所有获准客户端共用同一值。它与 DSH 窗口 Cookie、DeepSeek 账号授权和 API Key 不同。连接授权不等于任何具体写入的同意。
+
+1. **优先使用本会话已经配置且可用的随记 MCP 工具。** 已经能正常调用时，不再索要地址或 Token。
+2. 没有可用连接时，使用本 Skill 附带的 `scripts/connect.py`。以下 `<SKILL_DIR>` 必须替换为当前 Skill 的实际目录，不能依赖工作目录或猜测用户名。需要 Python 3.8 或更新版本（Windows 可用 `py -3`）。
+3. 使用真实客户端名称，例如 Codex；名称用于显示和缓存选择，不是不可伪造的身份认证，不得冒用其他客户端名称来读取其缓存。
+
+```sh
+python3 "<SKILL_DIR>/scripts/connect.py" connect --client "Codex"
+```
+
+连接器自动读取 `$DSH_HOME/agentic-notes/connection.json`；未设置 DSH_HOME 时使用用户目录下的 `.dsh/agentic-notes/connection.json`。这是不含 Token 的发现文件。它验证回环 IP 的 HTTP(S) 地址和当前实例，拒绝重定向，不扫描端口，不使用 `dsh-app://`，也不会读取插件配置中的 Token。
+
+- 返回 `connected`：已有授权有效，或批准后的领取已完成。Token 只由脚本管理，不会打印给模型。脚本已执行 `initialize` 和 `notifications/initialized`。
+- 返回 `pending`（退出码 3）：告诉用户在 **DSH 桌面 → 随记** 核对返回的配对码，点击「允许获取并保存」。**必须等真实用户在 DSH 确认。** 用户在外部对话说同意、申请方自报已批准，都不能替代该按钮。
+- 用户确认已在 DSH 批准后，再运行同一条 connect 命令。连接器凭本次临时领取证明取得设置页现有的共享 Token，仅领取一次，并保存到该客户端的私密本机缓存供后续复用。临时领取证明不能访问 MCP，不是客户端专用 MCP Token。
+- 返回 `denied`：停止连接，不自动换名字、换申请 ID 或重复弹申请来绕过拒绝。仅在用户再次明确要求后重新申请。
+- 返回 `expired` 或 `consumed`：本次领取未完成；说明需要重新申请并取得批准。网络或本机缓存失败不能当作授权成功。
+- DSH 重启或端口变化：再次 connect 会重新发现地址，已有有效共享 Token 不必重新授权。Token 重置后，旧缓存遇到 401 会被清除，必须重新申请。
+- 不高频轮询，不自行批准卡片，不读取原配置、其他客户端缓存或 DSH 登录凭据绕过授权。不在同一主机/用户环境、缺少发现文件或连接脚本时，说明前提并请用户启动随记或点击安装/更新 Skill；不要退回每次要求用户手填地址和 Token。
+
+连接成功后，通过连接器的 call 命令发送 MCP JSON，按 `tools/list` 的真实 Schema 使用工具。不要依赖旧清单。示例为只读发现：
+
+```sh
+printf '%s' '{"method":"tools/list"}' | python3 "<SKILL_DIR>/scripts/connect.py" call --client "Codex"
+```
+
+call 从 stdin 读取 `method` 和可选 `params`，自行附加共享 Token；不要把 Token 放进命令行、JSON 正文、模型回复或日志。 每个业务写操作应使用独立的 `requestId`，同一操作重试时保持不变；它不是授权申请 ID，同一事件复用的是 Surface ID。通信失败时先核对实际结果，不盲目重发写入。调用业务工具的格式为：
+
+```json
+{"method":"tools/call","params":{"name":"list_notebooks","arguments":{}}}
+```
+
+经用户在 DSH 明确授权后，连接器可在 `$DSH_HOME/agentic-notes/clients/`（默认用户 `.dsh` 下）保存私有缓存；POSIX 文件权限为 0600、缓存目录为 0700，Windows 依赖用户目录 ACL。不要打开或打印缓存内容。这里只提供正常授权流程和私有文件保护，不承诺隔离拥有同一用户完整文件访问权限的恶意进程。不要擅自编辑外部客户端配置；已注册的 MCP 连接优先复用。
 
 业务工具包括：
 
@@ -22,7 +51,23 @@ description: 连接随记 HTTP MCP，读取、搜索和管理本地笔记。写�
 - 待办与便笺：`todo_add` / `todo_update` / `todo_delete`、`memo_create` / `memo_update` / `memo_delete`。
 - 提示：`create_surface`、`update_surface`、`get_surface`、`list_surfaces`、`close_surface`；`notify` 是普通通知的兼容入口。
 
-设置读写不通过 MCP 暴露。
+## 外观与普通设置
+
+- `get_appearance` 读取首页、日记和笔记本图片引用。笔记本封面同时是该笔记本页与其笔记页的壁纸，不是两份独立设置。
+- `set_appearance` 的 `target` 为 notebook/home/diary。修改笔记本还要给 `notebook`；`dataUrl`、库内相对 `imagePath` 或 `clear:true` 三选一。先给用户预览图片、说明来源和目标，再取得明确确认。可以携带读取时的 `expectedPath` 防止覆盖别人刚改的图。
+- 只接受 PNG/JPEG/WebP/GIF。图片保护上限6MiB，HTTP整体还受现有4MiB传输保护；不暗中裁剪、压缩或改写图片。避免让模型凭空生成大段base64，可用库内已有图片引用，或在用户允许后由本机脚本编码图片经stdin交给连接器。不得传任意本机绝对路径或让服务器抓远程URL。
+- `get_settings` 返回公开设置白名单、外观信息和只读libraryRoot，不返回访问凭据。`update_settings {set:{...}}` 只提交本次用户要求的变更项，先展示旧值与新值并获得确认，不把读取结果整包回写。
+- 更换模型、引擎或开启诊断会影响后续数据流与费用；缩短回收站/日志保留可能导致后续自动清理，必须特别说明。修改通知偏好不等于获得浏览器或操作系统的通知权限。
+- 根目录、Token、授权批准、账户凭据和manualRules不在允许写入范围；不能用设置工具或内部文件绕过限制。
+- 独立外观/设置操作完成后，DSH提示卡可提供「撤销整批」。MCP本身尚无专用undo工具，不得把修改Surface状态说成已经撤销数据；新改动或图片内容冲突时应停止覆盖。
+
+示例（notebook与图片路径须替换成实际已读到且用户已确认的目标）：
+
+```json
+{"method":"tools/call","params":{"name":"set_appearance","arguments":{"target":"notebook","notebook":"咖啡","imagePath":"咖啡/images/cover.png","expectedPath":"","requestId":"本次操作唯一标识"}}}
+```
+
+其他能力缺口不要通过猜测工具名、任意界面dispatch或修改插件内部元数据来补齐。每次以tools/list为准。
 
 ## 同一事件持续携带 Surface ID
 
@@ -114,7 +159,7 @@ MCP 写工具直接修改文件，不会替调用方自动完成审查和确认�
 
 ## 安全
 
-- 不将 Token 发给其他域名，不写入仓库、日志、笔记或提示正文。
+- 不将 Token 发给其他域名，不写入仓库、日志、笔记或提示正文。只有用户已明确允许时，才由连接器写入指定私有本机缓存；不得把秘密打印给模型。
 - 不尝试传绝对路径或 `..`。
 - 不调用不存在、未授权或用户专用的工具。
 - 已安装 Skill 的更新由用户点击「安装更新」触发，直接替换现有文件，不自动安装、不备份。

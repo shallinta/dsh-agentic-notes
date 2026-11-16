@@ -202,7 +202,7 @@ updated: 2026-11-04T09:20:00+08:00
 - 支持 `initialize`、`ping`、`tools/list`、`tools/call`。
 - 工具：list_notebooks、list_notes、search_notes、read_note、read_todo、read_stickies，以及 create_note、write_note、rename_note、move_note、delete_note、update_frontmatter、update_notebook、reorder_notes、reorder_notebooks、todo_*、memo_*。
 - MCP 写入直接落盘。
-- 设置读写不通过 MCP 暴露。
+- 普通设置现通过 get_settings/update_settings 白名单开放；外观通过 get_appearance/set_appearance 开放。凭据、授权、目录切换和人工规则写入仍保留在受保护的用户入口。
 - 设置页显示地址、Token，可显示、复制、重新生成。
 - stdio `mcp-server.js` 与 HTTP 共用 `mcp-core.js`。
 
@@ -262,3 +262,21 @@ updated: 2026-11-04T09:20:00+08:00
 - 卡片 ID 不授予授权。用户确认入口仅供界面，模型/MCP 不能替用户批准写入。Skill 仍要求写入前展示方案并等待明确确认。
 - 本地日期每天首次打开时，对比已安装与插件附带 Skill 的内容哈希；未安装或一致则静默，不一致创建通用更新提示，同日不重复。
 - 用户点击安装更新后直接覆盖并校验，不自动安装、不备份。提示文案不绑定任何具体功能变化。
+
+## 十六、MCP 地址发现与共享 Token 领取
+
+- 设置页只管理一个共享 Token；不增加主从或客户端专用 Token，不做客户端权限列表。
+- Host 从实际监听 Origin 生成 HTTP 地址，在本机发布不含 Token 的发现信息。前端不再从 location.origin 拼接 dsh-app:// 地址。
+- 已有可用 MCP 连接优先复用。没有凭据的外部 Agent 使用附带连接器申请，在随记卡片中由用户核对配对码并明确允许，之后仅向该申请方单次返回现有共享值。
+- 接收方临时领取证明不能调用 MCP，不是另一个 MCP Token。公共入口不接受自报 approved，也不能替代 DSH 用户认证。
+- 申请拒绝、超时、重载、领取前换库或 Token 旋转不发放凭据；已批准结果卡关闭只移除通知。
+- 经批准可私密保存供该客户端后续复用；端口变化不要求重复复制凭据，Token 重置后需重新授权。完整写入仍须独立审查确认。
+- 安装 Skill 同时复制连接器，差异检查涵盖脚本；只在用户点击时直接覆盖，不备份、不替用户配置外部客户端。
+
+协议、公开安全限制及同用户文件权限的局限详见 [MCP 自动连接说明](./MCP-CONNECTION.md)。
+
+## 十七、MCP 外观与普通设置
+
+笔记本封面 cover 同时供笔记本页与该本笔记页作背景。首页和日记分别使用 homeBackground、diaryCover；界面和 MCP 复用同一图片校验与保存 Module，不另建一份壁纸状态。
+
+新增四个工具、字段限制、图片安全、普通设置白名单及其他能力缺口，统一记录在 [MCP 能力对照](./MCP-CAPABILITIES.md)。外观与设置继续走现有请求去重、任务提示和执行日志；失败批次回滚新资源，撤销会检查后续外观冲突。仅外观/设置的事务不复制或重写笔记正文。

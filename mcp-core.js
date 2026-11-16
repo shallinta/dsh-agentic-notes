@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { readAppearance } from './appearance.js'
+import { readPublicSettings } from './public-settings.js'
 import { createFileSurfaceStore } from './surface-persistence.js'
 import { surfaceTools, callSurfaceTool, surfaceToolResult } from './surface-tools.js'
 
@@ -49,6 +51,8 @@ export function proposalSignature(root) {
 
 export const mcpTools = [
   ...surfaceTools,
+  { name: 'get_appearance', description: '读取首页、日记和各笔记本的图片引用；笔记本封面也用于其笔记页壁纸。返回库内相对路径，不返回任意本机文件。', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'get_settings', description: '读取公开的普通设置与外观信息；不返回 Token、账户凭据或未知配置字段。libraryRoot 只读，不能通过 update_settings 修改。', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'list_notebooks', description: '列出笔记本', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'list_notes', description: '列出某个笔记本里的笔记', inputSchema: { type: 'object', properties: { notebook: { type: 'string' } }, required: ['notebook'], additionalProperties: false } },
   { name: 'search_notes', description: '按关键词搜索笔记标题和正文，返回完整命中文本，不截取摘要', inputSchema: { type: 'object', properties: { query: { type: 'string' }, notebook: { type: 'string' } }, required: ['query'], additionalProperties: false } },
@@ -67,6 +71,11 @@ for (const tool of mcpTools) {
 
 export function callMcpTool(root, name, args = {}, options = {}) {
   if (surfaceTools.some((tool) => tool.name === name)) return surfaceToolResult(callSurfaceTool(options.store || createFileSurfaceStore({ root }), name, args))
+  if (name === 'get_appearance') return { content: [{ type: 'text', text: JSON.stringify(readAppearance(manifest(root))) }] }
+  if (name === 'get_settings') {
+    if (!options.settings) throw new Error('设置读取需要宿主上下文，请通过 HTTP 或 stdio MCP 入口调用')
+    return { content: [{ type: 'text', text: JSON.stringify({ settings: readPublicSettings(options.settings), appearance: readAppearance(manifest(root)), libraryRoot: root }) }] }
+  }
   if (name === 'list_notebooks') return { content: [{ type: 'text', text: JSON.stringify(manifest(root).notebooks || []) }] }
   if (name === 'list_notes') return { content: [{ type: 'text', text: JSON.stringify(listNotes(root, String(args.notebook || ''))) }] }
   if (name === 'search_notes') {

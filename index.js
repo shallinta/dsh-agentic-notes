@@ -28,6 +28,9 @@ import { checkSkillUpdate, installSkill } from './skill-update.js'
 import { surfaceTools, callSurfaceTool, surfaceToolResult } from './surface-tools.js'
 import { recoverTaskSurfaces } from './surface-recovery.js'
 import { modelCharLimit, limitModelText } from './model-io.js'
+import { createMcpAccess, registerMcpAccessRoutes } from './mcp-access.js'
+import { applyAppearance, readAppearance, removeCreatedAppearance } from './appearance.js'
+import { readPublicSettings, validatePublicSettings, publicSettingProperties } from './public-settings.js'
 
 export const inject = ['webServer', 'connection']
 
@@ -40,6 +43,9 @@ const CONFIG_FILE = path.join(DSH_HOME, 'dsh-agentic-notes.json')
 const API_PATH = '/dsh-agentic-notes/api'
 const IMG_PATH = '/dsh-agentic-notes/img'
 const MCP_PATH = '/dsh-agentic-notes/mcp'
+const MCP_CONNECTION_FILE = path.join(DSH_HOME, 'agentic-notes', 'connection.json')
+let mcpAccess = null
+let mcpConnectionError = ''
 const SOUND_PATH = '/dsh-agentic-notes/sound'
 const ASSET_PATH = '/dsh-agentic-notes/asset'
 const SERIES_WORK_DIR = path.join(os.homedir(), 'Documents', 'deepseek-harness', 'suiji-ai')
@@ -1076,19 +1082,6 @@ function renameNoteOnDisk(root, rel, nextTitle, updateDiaryLinks = true) {
 }
 
 // ---------------------------------------------------------------- 图片
-
-function saveDataImage(root, dir, prefix, dataUrl) {
-  const match = /^data:(image\/(png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/.exec(String(dataUrl || ''))
-  if (!match) throw new Error('只支持 png、jpg、webp、gif 图片')
-  const buffer = Buffer.from(match[3].replace(/\s+/g, ''), 'base64')
-  if (buffer.length > 6 * 1024 * 1024) throw new Error('图片不能超过 6MB')
-  const ext = match[2] === 'jpeg' ? 'jpg' : match[2]
-  const rel = `${META_DIR}/${dir}/${prefix}-${Date.now()}.${ext}`
-  const abs = path.join(root, rel)
-  fs.mkdirSync(path.dirname(abs), { recursive: true })
-  fs.writeFileSync(abs, buffer)
-  return rel
-}
 
 function saveUploadImage(root, dataUrl) {
   const match = /^data:(image\/(png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/.exec(String(dataUrl || ''))
@@ -2180,6 +2173,9 @@ function buildState(root) {
       agentShadow: cfg.agentShadow === true,
       mcpToken: cfg.mcpToken || '',
       mcpPath: MCP_PATH,
+      mcpUrl: mcpAccess?.descriptor().mcpUrl || '',
+      mcpConnectionFile: MCP_CONNECTION_FILE,
+      mcpConnectionError,
       toolResultMaxChars: modelCharLimit(cfg.toolResultMaxChars),
       webFetchMaxChars: modelCharLimit(cfg.webFetchMaxChars),
       readNoteMaxChars: modelCharLimit(cfg.readNoteMaxChars),
@@ -2878,6 +2874,7 @@ function agentBaseline(root, manifest) {
     noteOrder: JSON.stringify(manifest.noteOrder || {}),
     notebooks: JSON.stringify((manifest.notebooks || []).map((notebook) => ({ name: notebook.name, description: notebook.description || '', keywords: notebook.keywords || [], private: notebook.private === true }))),
     ui: JSON.stringify(manifest.ui || {}),
+    appearance: JSON.stringify(readAppearance(manifest)),
     config: JSON.stringify(safeConfig),
   })
 }
@@ -2906,6 +2903,7 @@ function signatureMismatch(expected, root, manifest, operations) {
   }
   const { paths, kinds } = signatureTargets(operations)
   const has = (list) => [...kinds].some((kind) => list.includes(kind))
+  if (has(['setAppearance']) && base.appearance !== JSON.stringify(readAppearance(manifest))) return '外观在这期间被改动过，请重新读取'
   const filesNow = noteFileSignatures(root)
   for (const rel of paths) {
     if ((base.files[rel] || '') !== (filesNow[rel] || '')) return `「${rel}」在这期间被改动过，请重新生成方案`
@@ -2932,10 +2930,10 @@ function signatureMismatch(expected, root, manifest, operations) {
   return ''
 }
 
-function snapshotNotebook(root, runId, notebooksBefore, noteOrderBefore, stickiesBefore, todoBefore) {
+function snapshotNotebook(root, runId, notebooksBefore, noteOrderBefore, stickiesBefore, todoBefore, metadataOnly = false) {
   const dir = path.join(root, META_DIR, 'agent-runs', runId)
   fs.mkdirSync(dir, { recursive: true })
-  const files = listMarkdownFiles(root)
+  const files = metadataOnly ? [] : listMarkdownFiles(root)
   for (const rel of files) {
     const src = path.join(root, rel)
     const dest = path.join(dir, 'files', ...rel.split('/'))
@@ -2962,6 +2960,7 @@ function undoAgentRun(root, manifest, runId) {
   if (currentSignature !== meta.signature) {
     throw new Error(`这批操作之后笔记又有新的改动，不能整批撤销${signatureDelta(currentSignature, meta.signature)}`)
   }
+  if (meta.appearanceAfter !== undefined && meta.appearanceAfter !== JSON.stringify(readAppearance(manifest))) throw new Error('外观已被修改，不能整批撤销覆盖当前图片')
   const binaryConflicts = []
   for (const entry of meta.binaryAfter || []) {
     try {
@@ -2982,6 +2981,7 @@ function undoAgentRun(root, manifest, runId) {
     } catch { moveConflicts.push(move.to) }
   }
   if (moveConflicts.length) throw new Error(`这些移动后的附件又被修改，不能整批撤销：${moveConflicts.join('、')}`)
+  if (!meta.metadataOnly) {
   const snapshots = new Set(meta.files || [])
   for (const rel of listMarkdownFiles(root)) {
     if (snapshots.has(rel)) continue
@@ -2992,6 +2992,7 @@ function undoAgentRun(root, manifest, runId) {
     const dest = path.join(root, rel)
     fs.mkdirSync(path.dirname(dest), { recursive: true })
     fs.copyFileSync(src, dest)
+  }
   }
   manifest.notebooks = Array.isArray(meta.notebooks) ? meta.notebooks : manifest.notebooks
   if (Array.isArray(meta.captures)) manifest.captures = meta.captures
@@ -3049,6 +3050,7 @@ function undoAgentRun(root, manifest, runId) {
     saveConfig({ ...meta.config, ...(mcpToken ? { mcpToken } : {}) })
   }
   if (typeof meta.homeBackground === 'string') manifest.homeBackground = meta.homeBackground
+  if (typeof meta.diaryCover === 'string') manifest.diaryCover = meta.diaryCover
   if (typeof meta.privacyMode === 'boolean') manifest.ui = { ...(manifest.ui || {}), privacyMode: meta.privacyMode }
   for (const notebook of manifest.notebooks) fs.mkdirSync(path.join(root, notebook.name), { recursive: true })
   saveManifest(root, manifest)
@@ -3089,6 +3091,7 @@ function formatAgentOperationSummary(op) {
   const path = op.path || ''
   const target = op.notebook && op.title ? `${op.notebook}/${op.title}` : path
   const map = {
+    setAppearance: `设置外观：${op.target || ''}${op.notebook ? ` · ${op.notebook}` : ''}`,
     write: `重写笔记：${path}`, create: `新建笔记：${target}`, rename: `重命名：${path}`,
     move: `移动笔记：${path} → ${op.notebook || ''}`, delete: `删除笔记：${path}`,
     frontmatter: `更新笔记信息：${path}`, todoAdd: `添加待办：${op.text || ''}`,
@@ -3183,8 +3186,10 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
     const noteOrderBefore = JSON.parse(JSON.stringify(currentManifest.noteOrder || {}))
     const stickiesBefore = JSON.parse(JSON.stringify(currentManifest.stickies || []))
     const todoBefore = JSON.parse(JSON.stringify(readTodo(root)))
-    const snapshot = snapshotNotebook(root, candidate, notebooksBefore, noteOrderBefore, stickiesBefore, todoBefore)
+    const metadataOnly = operations.every((op) => ['setAppearance', 'settingsUpdate'].includes(op.op))
+    const snapshot = snapshotNotebook(root, candidate, notebooksBefore, noteOrderBefore, stickiesBefore, todoBefore, metadataOnly)
     const binaryFiles = snapshotAgentBinaries(root, snapshot.dir, operations)
+    const createdAppearanceFiles = []
     const appliedLocal = []
     const errorsLocal = []
     const binaryMoves = []
@@ -3192,7 +3197,13 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
     for (const op of operations) {
       try {
         const kind = String(op.op || '')
-        if (kind === 'write') {
+        if (kind === 'setAppearance') {
+          const { op: ignored, ...input } = op
+          const change = applyAppearance(root, currentManifest, input)
+          createdAppearanceFiles.push(...change.createdFiles)
+          binaryFiles.push(...change.createdFiles.map((rel) => ({ rel, existed: false, saved: '' })))
+          appliedLocal.push({ op: 'setAppearance', path: change.image, target: change.target, notebook: change.notebook || '' })
+        } else if (kind === 'write') {
           const rel = decodeRel(String(op.path || ''))
           if (!rel.endsWith('.md')) throw new Error('只能写 markdown 文件')
           if (typeof op.content !== 'string') throw new Error('write 必须提供 content')
@@ -3471,6 +3482,7 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
       }
     }
     if (errorsLocal.length && appliedLocal.length) {
+      if (!metadataOnly) {
       const beforeFiles = new Set(snapshot.files || [])
       for (const rel of beforeFiles) {
         const src = path.join(snapshot.dir, 'files', ...String(rel).split('/'))
@@ -3483,6 +3495,7 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
       for (const rel of listMarkdownFiles(root)) {
         if (!beforeFiles.has(rel)) { try { fs.unlinkSync(absPath(root, rel)) } catch { /* ignore */ } }
       }
+      }
       for (const move of [...binaryMoves].reverse()) {
         try {
           if (move?.to && fs.existsSync(absPath(root, move.to))) {
@@ -3491,6 +3504,7 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
           }
         } catch { /* ignore */ }
       }
+      removeCreatedAppearance(root, createdAppearanceFiles)
       currentManifest.notebooks = notebooksBefore
       currentManifest.noteOrder = noteOrderBefore
       currentManifest.stickies = stickiesBefore
@@ -3517,6 +3531,7 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
     })
     writeJson(path.join(snapshot.dir, 'meta.json'), {
       id: candidate,
+      metadataOnly,
       at: nowIso(),
       instruction,
       notebooks: notebooksBefore,
@@ -3529,6 +3544,8 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
       binaryAfter,
       binaryMoves,
       homeBackground: homeBackgroundBefore,
+      diaryCover: diaryCoverBefore,
+      appearanceAfter: JSON.stringify(readAppearance(currentManifest)),
       privacyMode: privacyModeBefore,
       files: snapshot.files,
       signature,
@@ -4585,11 +4602,20 @@ const MCP_WRITE_TOOLS = [
   ['memo_delete', '删除便笺', { id: 'string' }, ['id']],
   ['reorder_notes', '调整笔记本内笔记顺序，paths 必须是该笔记本全部笔记的新顺序', { notebook: 'string', paths: 'array' }, ['notebook', 'paths']],
   ['reorder_notebooks', '调整笔记本顺序，names 必须是全部笔记本的新顺序', { names: 'array' }, ['names']],
+  ['set_appearance', '设置或清除笔记本封面（同时用作笔记本及其笔记页壁纸）、首页背景或日记背景。先展示图片来源与目标并取得用户确认；dataUrl/imagePath/clear=true三选一。imagePath仅接受当前笔记库内的图片，不接受任意本机路径或远程URL。', { target: 'string', notebook: 'string', dataUrl: 'string', imagePath: 'string', clear: 'boolean', expectedPath: 'string' }, ['target']],
+  ['update_settings', '更新公开的普通设置。必须先展示具体键和值并取得用户确认；切换模型影响后续数据流与计费。不能修改目录、凭据、授权或人工规则。', { set: 'object' }, ['set']],
   ['update_notebook', '修改笔记本的名称、描述、关键词或 Agent 维护规则。动手前先读 list_notebooks 里的 agentRules 与 manualRules；两者冲突时以 manualRules 为准。严禁修改 manualRules（仅人工维护、只读，写入会被拒绝），也严禁用改写笔记绕过它。', { notebook: 'string', nextName: 'string', description: 'string', keywords: 'array', agentRules: 'string' }, ['notebook']],
 ].map(([name, description, props, required]) => ({
   name, description,
   inputSchema: { type: 'object', properties: Object.fromEntries(Object.entries(props).map(([key, type]) => [key, { type }])), required, additionalProperties: false },
 }))
+const appearanceInput = MCP_WRITE_TOOLS.find((tool) => tool.name === 'set_appearance').inputSchema.properties
+appearanceInput.target.enum = ['notebook', 'home', 'diary']
+appearanceInput.dataUrl.description = '最终图片的 base64 data URL；PNG/JPEG/WebP/GIF，图片最多6MiB，HTTP整包仍受4MiB传输保护，不会自动裁剪压缩'
+appearanceInput.imagePath.description = '当前笔记库内已有图片的相对路径；不接受任意本机路径或远程URL'
+appearanceInput.clear.description = 'true清除自定义图片；首页恢复内置背景，笔记本/日记清除自定义封面'
+appearanceInput.expectedPath.description = '可选，读取时的旧图片引用（包括空字符串）；已变化时拒绝覆盖'
+MCP_WRITE_TOOLS.find((tool) => tool.name === 'update_settings').inputSchema.properties.set = { type: 'object', properties: publicSettingProperties, additionalProperties: false, minProperties: 1 }
 for (const tool of MCP_WRITE_TOOLS) {
   tool.inputSchema.properties.surfaceId = { type: 'string', description: '同一事件返回的 Surface ID；后续请求持续携带，实际采用的 ID 随结果返回' }
   tool.inputSchema.properties.requestId = { type: 'string', description: '请求唯一标识，重试请求保持不变' }
@@ -4614,10 +4640,11 @@ function validateMcpToolArgs(name, args) {
     if (prop.type === 'array' && !Array.isArray(value)) throw new Error(`参数 ${key} 需要数组`)
     if (prop.type === 'object' && (typeof value !== 'object' || value === null || Array.isArray(value))) throw new Error(`参数 ${key} 需要对象`)
   }
+  if (name === 'update_settings') validatePublicSettings(args.set)
 }
 
 async function callHttpMcpTool(root, name, args = {}, ctx = null) {
-  if (!args.requestId || ['list_notebooks', 'list_notes', 'search_notes', 'read_note', 'read_todo', 'read_stickies', 'get_surface', 'list_surfaces'].includes(name)) return callHttpMcpToolInner(root, name, args, ctx)
+  if (!args.requestId || ['list_notebooks', 'list_notes', 'search_notes', 'read_note', 'read_todo', 'read_stickies', 'get_settings', 'get_appearance', 'get_surface', 'list_surfaces'].includes(name)) return callHttpMcpToolInner(root, name, args, ctx)
   const store = surfaceStore(root)
   const key = `mcp:${String(args.requestId)}`
   const record = store.beginRequest(key, crypto.createHash('sha256').update(JSON.stringify(canonicalValue({ name, args }))).digest('hex'))
@@ -4648,19 +4675,22 @@ async function callHttpMcpToolInner(root, name, args = {}, ctx = null) {
   if (existing?.visibility !== 'removed' && ['waiting_user', 'waiting_confirmation'].includes(existing?.status)) throw new Error('该任务正在等待用户，请先读取真实回答')
   if (attempt !== undefined && existing && Number(attempt) !== existing.attempt) throw new Error('旧执行尝试已结束')
   const continuing = existing && existing.visibility !== 'removed' && !terminalEvent(existing.status)
+  const operationTitle = name === 'set_appearance' ? '更新外观' : name === 'update_settings' ? '更新设置' : name === 'get_settings' ? '读取设置' : name === 'get_appearance' ? '读取外观' : '处理笔记'
   const card = store.create({ surfaceId, requestId, attempt, restart: existing && existing.visibility !== 'removed' && terminalEvent(existing.status),
-    source: 'mcp', kind: 'mcp', state: 'running', title: continuing ? existing.title : '处理笔记', body: continuing ? existing.body : '正在处理外部请求……' })
+    source: 'mcp', kind: 'mcp', state: 'running', title: continuing ? existing.title : operationTitle, body: continuing ? existing.body : '正在处理外部请求……' })
   args = businessArgs
-  const readNames = new Set(['list_notebooks', 'list_notes', 'search_notes', 'read_note', 'read_todo', 'read_stickies'])
+  const readNames = new Set(['list_notebooks', 'list_notes', 'search_notes', 'read_note', 'read_todo', 'read_stickies', 'get_settings', 'get_appearance'])
   if (readNames.has(name)) {
     try {
-      const result = callMcpTool(root, name, args, { store })
+      const result = callMcpTool(root, name, args, { store, settings: readPublicSettings(readConfig()) })
       if (!continuing) store.update(card.id, { state: 'succeeded', title: '读取完成', body: '已返回请求的数据。' }, { attempt: card.attempt })
       return { ...result, structuredContent: { surfaceId: card.id, eventId: card.eventId, attempt: card.attempt } }
     } catch (err) { store.update(card.id, { state: 'failed', title: '读取失败', body: err.message }, { attempt: card.attempt }); throw err }
   }
   let operation = null
-  if (name === 'create_note') operation = { op: 'create', notebook: args.notebook, title: args.title, body: args.body }
+  if (name === 'set_appearance') operation = { op: 'setAppearance', ...args }
+  else if (name === 'update_settings') operation = { op: 'settingsUpdate', set: args.set }
+  else if (name === 'create_note') operation = { op: 'create', notebook: args.notebook, title: args.title, body: args.body }
   else if (name === 'write_note') operation = { op: 'write', path: args.path, content: args.content }
   else if (name === 'rename_note') operation = { op: 'rename', path: args.path, title: args.title }
   else if (name === 'move_note') operation = { op: 'move', path: args.path, notebook: args.notebook, title: args.title }
@@ -4688,7 +4718,8 @@ async function callHttpMcpToolInner(root, name, args = {}, ctx = null) {
     const out = await applyAgentOperations(root, [operation], 'MCP 外部写入', null, true, () => { store.assertRunning(card.id, card.attempt); versionGuard() })
     if (out.errors?.length) throw new Error(out.errors.join('；'))
     const rulesUpdated = await distillNotebookRules(ctx, root, { instruction: 'MCP 外部写入', operations: [operation], view: '' })
-    if (!continuing) store.update(card.id, { state: 'succeeded', title: '改动已完成', body: '已应用外部请求的改动。' }, { attempt: card.attempt })
+    if (!continuing) store.update(card.id, { state: 'succeeded', title: name === 'set_appearance' ? '外观已更新' : name === 'update_settings' ? '设置已更新' : '改动已完成', body: '已应用外部请求的改动。',
+      ...(['set_appearance', 'update_settings'].includes(name) && out.runId ? { actions: [{ id: 'undo', label: '撤销整批', type: 'undo-run', runId: out.runId }] } : {}) }, { attempt: card.attempt })
     const metadata = { surfaceId: card.id, eventId: card.eventId, attempt: card.attempt }
     return { content: [{ type: 'text', text: JSON.stringify({ ok: true, applied: out.applied, runId: out.runId, rulesUpdated, ...metadata }) }], structuredContent: metadata }
   } catch (err) {
@@ -5276,6 +5307,16 @@ export function apply(ctx) {
 
   const disposers = []
   if (!readConfig().mcpToken) saveConfig({ mcpToken: crypto.randomBytes(24).toString('hex') })
+  let access
+  try {
+    access = createMcpAccess({ origin: ctx.webServer.getOrigin(), file: MCP_CONNECTION_FILE, readToken: () => readConfig().mcpToken, root: rootOf, store: () => surfaceStore(rootOf()) })
+    mcpAccess = access; mcpConnectionError = ''
+    const stopRoutes = registerMcpAccessRoutes(ctx.webServer, access)
+    const timer = setInterval(() => { try { access.sweep() } catch { /* next request reports errors */ } }, 1000)
+    timer.unref?.()
+    disposers.push(() => { clearInterval(timer); try { stopRoutes() } finally { access.dispose(); if (mcpAccess === access) mcpAccess = null } })
+  } catch (err) { try { access?.dispose() } catch {} ; if (mcpAccess === access) mcpAccess = null; mcpConnectionError = `MCP 自动连接不可用：${err.message}` }
+
   disposers.push(ctx.webServer.register({
     kind: 'exact',
     path: MCP_PATH,
@@ -5293,7 +5334,7 @@ export function apply(ctx) {
       try {
         const root = rootOf()
         if (!root) throw new Error('还没有选择笔记目录')
-        if (payload.method === 'initialize') return send({ jsonrpc: '2.0', id: payload.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'suiji', version: '0.3.0', commit: pluginCommit() } } })
+        if (payload.method === 'initialize') return send({ jsonrpc: '2.0', id: payload.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'suiji', version: '0.4.0', commit: pluginCommit() } } })
         if (payload.method === 'ping') return send({ jsonrpc: '2.0', id: payload.id, result: {} })
         if (payload.method === 'tools/list') return send({ jsonrpc: '2.0', id: payload.id, result: { tools: [...mcpTools, ...MCP_WRITE_TOOLS] } })
         if (payload.method === 'tools/call') return send({ jsonrpc: '2.0', id: payload.id, result: await callHttpMcpTool(root, payload.params?.name, payload.params?.arguments || {}, ctx) })
@@ -5548,6 +5589,10 @@ async function surfaceCommand(ctx, root, op, args) {
     })
   }
   if (op === 'surface.open') {
+    for (const card of store.list().queue) if (card.event?.kind === 'mcp-access' && card.status === 'waiting_confirmation' && card.target?.accessInstanceId !== mcpAccess?.descriptor().instanceId) {
+      store.update(card.id, { state: 'cancelled', title: 'MCP 授权申请已失效', body: '宿主已重新加载，请让外部 Agent 重新申请。', actions: [], interaction: null, allowFreeText: false, size: 'small' })
+    }
+
     if (!surfaceRecoveryRoots.has(root)) {
       await enqueueRootWrite(root, () => recoverTaskSurfaces(root, { store, tasks: taskSurfaces,
         captureAlive: (capture) => activeArchiveIds.has(capture.id), questionAlive: (capture) => captureQuestions.has(capture.id),
@@ -5569,6 +5614,11 @@ async function surfaceCommand(ctx, root, op, args) {
     const id = card.id
     const text = String(input.text || '')
     const target = card.target || {}
+    if (action.type === 'approve-mcp-access' || action.type === 'deny-mcp-access') {
+      if (!mcpAccess) throw new Error('授权入口已重新加载，请让外部 Agent 重新申请')
+      if (card.interaction?.kind !== 'mcp-access' || card.target?.accessRequestId !== action.requestId || card.target?.accessInstanceId !== mcpAccess.descriptor().instanceId) throw new Error('授权申请与当前宿主或卡片不匹配，请重新申请')
+      return mcpAccess.decide(action.requestId, action.type === 'approve-mcp-access')
+    }
     if (action.type === 'dismiss') { store.close(id); return { ok: true } }
     if (action.type === 'view-note') return { navigate: { kind: 'note', path: action.path } }
     if (action.type === 'view-diary') return { navigate: { kind: 'diaryDoc', doc: action.doc, date: action.date } }
@@ -6399,28 +6449,17 @@ async function dispatchUnlocked(ctx, op, args) {
       return confirmRewrite(root, manifest, String(args.id || ''))
     case 'capture.undoRewrite':
       return undoRewrite(root, manifest, String(args.id || ''))
-    case 'notebook.setCover': {
-      const entry = manifest.notebooks.find((n) => n.name === args.name)
-      if (!entry) throw new Error('找不到笔记本')
-      entry.cover = saveDataImage(root, 'covers', `book-${entry.id.slice(0, 8)}`, args.dataUrl)
-      saveManifest(root, manifest)
-      return { cover: entry.cover }
-    }
-    case 'notebook.clearCover': {
-      const entry = manifest.notebooks.find((n) => n.name === args.name)
-      if (entry) entry.cover = ''
-      saveManifest(root, manifest)
-      return { ok: true }
-    }
-    case 'home.setBackground': {
-      manifest.homeBackground = saveDataImage(root, 'backgrounds', 'home', args.dataUrl)
-      saveManifest(root, manifest)
-      return { background: manifest.homeBackground }
-    }
-    case 'home.clearBackground': {
-      manifest.homeBackground = ''
-      saveManifest(root, manifest)
-      return { ok: true }
+    case 'notebook.setCover':
+    case 'notebook.clearCover':
+    case 'home.setBackground':
+    case 'home.clearBackground':
+    case 'diary.setCover':
+    case 'diary.clearCover': {
+      const target = op.startsWith('notebook.') ? 'notebook' : op.startsWith('home.') ? 'home' : 'diary'
+      const input = { target, ...(target === 'notebook' ? { notebook: args.name } : {}), ...(op.includes('.clear') ? { clear: true } : { dataUrl: args.dataUrl }) }
+      const change = applyAppearance(root, manifest, input)
+      try { saveManifest(root, manifest) } catch (err) { removeCreatedAppearance(root, change.createdFiles); throw err }
+      return { ok: true, cover: change.image, background: change.image }
     }
     case 'sticky.raise': {
       const sticky = manifest.stickies.find((s) => s.id === args.id)
@@ -6447,16 +6486,6 @@ async function dispatchUnlocked(ctx, op, args) {
         target.pinned = false
         saveManifest(root, manifest)
       }
-      return { ok: true }
-    }
-    case 'diary.setCover': {
-      manifest.diaryCover = saveDataImage(root, 'covers', 'diary', args.dataUrl)
-      saveManifest(root, manifest)
-      return { cover: manifest.diaryCover }
-    }
-    case 'diary.clearCover': {
-      manifest.diaryCover = ''
-      saveManifest(root, manifest)
       return { ok: true }
     }
     case 'sticky.create': {

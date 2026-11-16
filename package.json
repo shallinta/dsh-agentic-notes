@@ -1,6 +1,6 @@
 {
   "name": "@suiji-ai/dsh-agentic-notes",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "description": "随记：DSH 本地笔记插件，随手记录、AI 归档、日记、待办、便笺与 MCP。",
   "exports": {
@@ -23,6 +23,9 @@
     "native-agent-tools.js",
     "agent-service.js",
     "model-io.js",
+    "mcp-access.js",
+    "appearance.js",
+    "public-settings.js",
     "mcp-server.js",
     "mcp-core.js",
     "event-model.js",

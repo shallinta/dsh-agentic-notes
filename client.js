@@ -2124,7 +2124,7 @@ window.__ModuleLoader__.load({
       const [reminderSpeechVolume, setReminderSpeechVolume] = useState(state.settings?.reminderSpeechVolume || 100)
       const [stickyTransparency, setStickyTransparency] = useState(state.settings?.stickyTransparency ?? (Number.isFinite(Number(state.settings?.stickyOpacity)) ? 100 - Number(state.settings.stickyOpacity) : 55))
       const [todoTransparency, setTodoTransparency] = useState(state.settings?.todoTransparency ?? 36)
-      const mcpUrl = `${location.origin}${state.settings?.mcpPath || '/dsh-agentic-notes/mcp'}`
+      const mcpUrl = state.settings?.mcpUrl || ''
       const [notificationPermission, setNotificationPermission] = useState(() => typeof Notification !== 'undefined' ? Notification.permission : 'unsupported')
       const [provider, setProvider] = useState(state.settings?.model?.provider || '')
       const [model, setModel] = useState(state.settings?.model?.model || '')
@@ -2255,7 +2255,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dsan-settings-avatar-shell' },
             h('div', { className: 'dsan-settings-avatar-wrap' },
               h('img', { className: 'dsan-settings-avatar', src: pluginAsset('suiji-logo.webp'), alt: '随记 logo' })),
-            h('span', { className: 'dsan-settings-ver' }, '随记 · v0.3.0'))),
+            h('span', { className: 'dsan-settings-ver' }, '随记 · v0.4.0'))),
         h(SettingsSection, { title: '笔记库', desc: '所有笔记、日记、便笺和提醒都存在这个目录里。' },
           h('div', { className: 'dsan-set-row' },
             h('div', { style: { fontSize: 12, lineHeight: 1.6, wordBreak: 'break-all', marginBottom: 8 } }, `当前目录：${root}`),
@@ -2487,9 +2487,10 @@ window.__ModuleLoader__.load({
               })),
           h('div', { className: 'dsan-set-hint' }, 'provider 是服务商标识，model 是具体模型 ID，不是展示名称。')),
 
-        h(SettingsSection, { title: '外部连接', desc: '外部 AI 通过该地址调用随记；写入会直接落盘。安装 Skill 后，其他 AI 可按说明连接。', action: h('button', { type: 'button', className: 'dsan-btn small', onClick: () => api('mcp.skill.install').then(({ path }) => notifySurface({ title: 'Skill 已安装', body: path, duration: 8000 })).catch((err) => notifySurface({ title: 'Skill 安装失败', body: err.message })) }, '安装 Skill') },
-          h('div', { className: 'dsan-set-hint', style: { marginBottom: 8, wordBreak: 'break-all' } }, mcpUrl),
-          h('div', { className: 'dsan-set-hint', style: { marginBottom: 8 } }, '仅监听本机。Token 等同于直接写入权限，只提供给可信的 AI 客户端。'),
+        h(SettingsSection, { title: '外部连接', desc: '只管理一个共享 Token。安装或更新 Skill 后，外部 Agent 自动发现本机地址；无凭据时需你在随记授权卡明确允许，已有授权可复用。', action: h('button', { type: 'button', className: 'dsan-btn small', onClick: () => api('mcp.skill.install').then(({ path }) => notifySurface({ title: 'Skill 和连接器已安装', body: path })).catch((err) => notifySurface({ title: 'Skill 安装失败', body: err.message })) }, '安装 Skill') },
+          h('div', { className: 'dsan-set-hint', style: { marginBottom: 8, wordBreak: 'break-all' } }, mcpUrl || state.settings?.mcpConnectionError || 'HTTP MCP 地址尚未就绪'),
+          h('div', { className: 'dsan-set-hint', style: { marginBottom: 8, wordBreak: 'break-all' } }, `自动发现文件：${state.settings?.mcpConnectionFile || '尚未就绪'}（不含 Token）`),
+          h('div', { className: 'dsan-set-hint', style: { marginBottom: 8 } }, '所有获准 Agent 共用这一 Token，具有相同的 MCP 接口权限。核对配对码后再允许领取；重新生成会让所有旧连接失效。具体写入仍需审查确认。'),
           h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 } },
             h('code', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, mcpVisible ? mcpToken : '••••••••••••'),
             h('button', { type: 'button', className: 'dsan-btn small', onClick: () => setMcpVisible((value) => !value) }, mcpVisible ? '隐藏' : '显示'),
