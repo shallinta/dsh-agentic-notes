@@ -319,7 +319,7 @@ window.__ModuleLoader__.load({
 .dsan-reminder-foot{display:flex;justify-content:flex-end;margin-top:10px}
 .dsan-reminder-stop{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font-size:11.5px;padding:4px 9px;border-radius:6px;cursor:pointer}
 .dsan-reminder-stop:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2)}
-.dsan-overlay{position:absolute;inset:0;background:rgba(0,0,0,.34);display:flex;align-items:center;justify-content:center;z-index:90;padding:24px}
+.dsan-overlay{position:fixed;inset:0;background:rgba(0,0,0,.34);display:flex;align-items:center;justify-content:center;z-index:90;padding:24px}
 .dsan-modal{background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l2);border-radius:14px;box-shadow:0 24px 60px rgba(0,0,0,.28);width:min(560px,100%);max-height:calc(88vh / var(--dsan-zoom, 1));display:flex;flex-direction:column;overflow:hidden}
 .dsan-modal.wide{width:min(920px,100%)}
 .dsan-modal-head{display:flex;align-items:center;padding:14px 16px;border-bottom:1px solid var(--dsw-alias-border-l1);font-weight:600}
@@ -2255,7 +2255,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dsan-settings-avatar-shell' },
             h('div', { className: 'dsan-settings-avatar-wrap' },
               h('img', { className: 'dsan-settings-avatar', src: pluginAsset('suiji-logo.webp'), alt: '随记 logo' })),
-            h('span', { className: 'dsan-settings-ver' }, '随记 · v0.4.0'))),
+            h('span', { className: 'dsan-settings-ver' }, '随记 · v0.4.1'))),
         h(SettingsSection, { title: '笔记库', desc: '所有笔记、日记、便笺和提醒都存在这个目录里。' },
           h('div', { className: 'dsan-set-row' },
             h('div', { style: { fontSize: 12, lineHeight: 1.6, wordBreak: 'break-all', marginBottom: 8 } }, `当前目录：${root}`),

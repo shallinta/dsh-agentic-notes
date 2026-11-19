@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { runNativeToolLoop, validateToolArguments } from './native-agent-loop.js'
 import { nativeAgentToolSchemas, createNativeToolExecutor } from './native-agent-tools.js'
 import { createAgentService } from './agent-service.js'
-import { mcpTools, callMcpTool, proposalSignature } from './mcp-core.js'
+import { mcpTools, callMcpTool, proposalSignature, assertPublicNotePath } from './mcp-core.js'
 import { createFileSurfaceStore } from './surface-persistence.js'
 import { createTaskSurfaces } from './task-surfaces.js'
 import { terminal as terminalEvent } from './event-model.js'
@@ -31,6 +31,9 @@ import { modelCharLimit, limitModelText } from './model-io.js'
 import { createMcpAccess, registerMcpAccessRoutes } from './mcp-access.js'
 import { applyAppearance, readAppearance, removeCreatedAppearance } from './appearance.js'
 import { readPublicSettings, validatePublicSettings, publicSettingProperties } from './public-settings.js'
+import { previewNotebookDelete, trashNotebook, restoreNotebook, listTrashedNotebooks, findNotebookTrash, preflightNotebookUndo, undoNotebookLifecycle, notebookDirectoryState, notebookMetadataRevision, trashDeletedAt } from './notebook-trash.js'
+import { getOperation, listOperations, operationRevision } from './operation-history.js'
+import { changeReminder, reminderRevision, reminderScheduleSchema } from './reminder-management.js'
 
 export const inject = ['webServer', 'connection']
 
@@ -654,6 +657,33 @@ function ensureNotebook(root, manifest, name, extra = {}) {
   return entry
 }
 
+function createEmptyNotebook(root, manifest, args, allowManualRules = false) {
+  const name = String(args.name || '').trim()
+  if (!name || name.startsWith('.') || safeName(name, '') !== name || [DIARY_DIR, MEMO_DIR].includes(name)) throw new Error('笔记本名称无效、属于保留目录或超出文件名规则')
+  if (!allowManualRules && Object.hasOwn(args, 'manualRules')) throw new Error('manualRules 仅人工维护，不能通过 Agent/MCP 初始化或修改')
+  if (args.keywords !== undefined && (!Array.isArray(args.keywords) || args.keywords.some((v) => typeof v !== 'string'))) throw new Error('keywords 需要字符串数组')
+  const dir = absPath(root, name)
+  if (manifest.notebooks.some((book) => book.name === name) || fs.existsSync(dir)) throw new Error('同名笔记本或目录已存在，未覆盖')
+  return ensureNotebook(root, manifest, name, { description: String(args.description || ''), keywords: args.keywords || [], agentRules: String(args.agentRules || ''),
+    ...(allowManualRules ? { manualRules: String(args.manualRules || '') } : {}), private: args.private === true, auto: false })
+}
+function manualRulesState(manifest) {
+  return JSON.stringify((manifest.notebooks || []).map((book) => [book.id, book.manualRules || '']).sort((a,b) => String(a[0]).localeCompare(String(b[0]))))
+}
+function assertEmptyCreatedDirs(root, names) {
+  const visit = (dir) => {
+    const stat = fs.lstatSync(dir)
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('新建目录类型已变化，未自动删除')
+    for (const name of fs.readdirSync(dir)) { const child = path.join(dir, name); if (!fs.lstatSync(child).isDirectory() || fs.lstatSync(child).isSymbolicLink()) throw new Error('新建目录中有其他内容，未自动删除'); visit(child) }
+  }
+  for (const name of names) { const dir = absPath(root, name); if (fs.existsSync(dir)) visit(dir) }
+}
+function removeCreatedNotebookDirs(root, names) {
+  assertEmptyCreatedDirs(root, names)
+  const removeEmpty = (dir) => { for (const name of fs.readdirSync(dir)) removeEmpty(path.join(dir, name)); fs.rmdirSync(dir) }
+  for (const name of names) { const dir = absPath(root, name); if (fs.existsSync(dir)) removeEmpty(dir) }
+}
+
 function listNoteFiles(root, notebookName) {
   const dir = absPath(root, safeName(notebookName, ''))
   let names = []
@@ -1175,10 +1205,7 @@ function purgeTrash(root, days) {
     const abs = path.join(dir, name)
     try {
       const stat = fs.statSync(abs)
-      const stamp = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})/.exec(name)
-      const deletedAt = stamp
-        ? new Date(Number(stamp[1]), Number(stamp[2]) - 1, Number(stamp[3]), Number(stamp[4]), Number(stamp[5]), Number(stamp[6])).getTime()
-        : stat.mtimeMs
+      const deletedAt = trashDeletedAt(name, stat.mtimeMs)
       if (deletedAt < cutoff) fs.rmSync(abs, { recursive: true, force: true })
     } catch { /* ignore */ }
   }
@@ -2002,9 +2029,10 @@ function normalizeTodoItems(root, incoming, created = []) {
   const now = new Date()
   return incoming.map((item) => {
     const old = byId.get(item.id)
+    const reminderSuppressed = old?.reminderSuppressed === true && old.text === item.text
     const done = item.done === true
     // 已有待办的提醒以磁盘为准，避免客户端拿着旧 items 覆盖刚刚触发过的 nextAt。
-    let reminder = old?.reminder && typeof old.reminder === 'object'
+    let reminder = reminderSuppressed ? null : old?.reminder && typeof old.reminder === 'object'
       ? { ...old.reminder }
       : (item.reminder && typeof item.reminder === 'object' ? { ...item.reminder } : null)
     if (old && old.text !== item.text) {
@@ -2015,7 +2043,7 @@ function normalizeTodoItems(root, incoming, created = []) {
         reminder = null
       }
     }
-    if (!reminder && !done && /提醒/.test(String(item.text || ''))) reminder = parseReminder(item.text, now)
+    if (!reminderSuppressed && !reminder && !done && /提醒/.test(String(item.text || ''))) reminder = parseReminder(item.text, now)
     if (reminder) {
       const hadReminder = !!(old && old.reminder)
       if (done) {
@@ -2039,6 +2067,7 @@ function normalizeTodoItems(root, incoming, created = []) {
       tags,
       createdAt: item.createdAt || now.toISOString(),
       ...(reminder ? { reminder } : {}),
+      ...(reminderSuppressed ? { reminderSuppressed: true } : {}),
     }
   })
 }
@@ -2068,6 +2097,7 @@ function listReminderTasks(root) {
         text: item.text,
         schedule: reminderScheduleText(reminder),
         kind: reminder.kind || 'once',
+        specification: { kind: reminder.kind || 'once', ...(reminder.at ? { at: reminder.at } : {}), ...(reminder.everyMs ? { everySeconds: reminder.everyMs / 1000 } : {}), ...(reminder.hour !== undefined ? { hour: reminder.hour } : {}), ...(reminder.minute !== undefined ? { minute: reminder.minute } : {}), ...(reminder.weekday ? { weekday: ({ '一':1,'二':2,'三':3,'四':4,'五':5,'六':6,'日':7,'天':7 })[reminder.weekday] } : {}), timeZone: reminder.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone },
         periodic: reminder.kind !== 'once',
         nextAt: localIso(reminder.nextAt),
         nextAtUtc: reminder.nextAt || '',
@@ -2764,15 +2794,6 @@ function renameNotebookOp(root, manifest, oldName, newName) {
   return clean
 }
 
-function deleteNotebookOp(root, manifest, name) {
-  const entry = manifest.notebooks.find((item) => item.name === name)
-  if (!entry) throw new Error(`找不到笔记本 ${name}`)
-  const dir = path.join(root, entry.name)
-  if (manifest.noteOrder) delete manifest.noteOrder[name]
-  if (fs.existsSync(dir)) moveToTrash(root, dir, entry.name)
-  manifest.notebooks = manifest.notebooks.filter((item) => item.name !== name)
-  return name
-}
 
 function frontmatterOp(root, rel, set, unset) {
   const { abs } = resolveNote(root, rel)
@@ -2952,15 +2973,19 @@ function signatureDelta(current, stored) {
   return ''
 }
 
-function undoAgentRun(root, manifest, runId) {
-  const dir = path.join(root, META_DIR, 'agent-runs', runId)
+function preflightUndo(root, manifest, runId, signatureSnapshot = null) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(runId))) throw new Error('操作记录 ID 无效')
+  const dir = absPath(root, `${META_DIR}/agent-runs/${runId}`)
   const meta = readJson(path.join(dir, 'meta.json'), null)
   if (!meta) throw new Error('找不到这批操作的记录')
-  const currentSignature = stateSignature(root, manifest)
+  if (meta.status === 'undone') throw new Error('这批操作已经撤销，不能重复执行')
+  if (meta.status === 'undoing') throw new Error('上次撤销中断，需先检查实际结果，不能自动重放')
+  const currentSignature = signatureSnapshot === null ? stateSignature(root, manifest) : signatureSnapshot
   if (currentSignature !== meta.signature) {
-    throw new Error(`这批操作之后笔记又有新的改动，不能整批撤销${signatureDelta(currentSignature, meta.signature)}`)
+    throw new Error('这批操作之后数据又有新的改动，不能整批撤销；请读取当前状态后再生成方案')
   }
   if (meta.appearanceAfter !== undefined && meta.appearanceAfter !== JSON.stringify(readAppearance(manifest))) throw new Error('外观已被修改，不能整批撤销覆盖当前图片')
+  if (meta.manualRulesAfter !== undefined && meta.manualRulesAfter !== manualRulesState(manifest)) throw new Error('人工规则已变化，不能整批撤销覆盖')
   const binaryConflicts = []
   for (const entry of meta.binaryAfter || []) {
     try {
@@ -2970,6 +2995,7 @@ function undoAgentRun(root, manifest, runId) {
     } catch { binaryConflicts.push(entry.rel) }
   }
   if (binaryConflicts.length) throw new Error(`这些附件在操作后又被修改，不能整批撤销：${binaryConflicts.join('、')}`)
+  for (const change of meta.notebookLifecycle || []) preflightNotebookUndo(root, change, manifest)
   const moveConflicts = []
   for (const move of meta.binaryMoves || []) {
     try {
@@ -2981,6 +3007,31 @@ function undoAgentRun(root, manifest, runId) {
     } catch { moveConflicts.push(move.to) }
   }
   if (moveConflicts.length) throw new Error(`这些移动后的附件又被修改，不能整批撤销：${moveConflicts.join('、')}`)
+  if (meta.manualRulesAfter === undefined) {
+    const before = new Map((meta.notebooks || []).map((book) => [book.id, book]))
+    for (const book of manifest.notebooks) {
+      const old = before.get(book.id)
+      if (String(book.manualRules || '') !== String(old?.manualRules || '')) throw new Error('人工规则与旧快照不同，不能自动恢复覆盖')
+    }
+  }
+  for (const edit of meta.agentRuleEdits || []) {
+    const book = manifest.notebooks.find((entry) => entry.id === edit.id)
+    if (!book || String(book.agentRules || '') !== edit.after) throw new Error('维护规则已有后续修改，不能撤销覆盖')
+  }
+  if (Array.isArray(meta.createdNotebookAfter)) {
+    for (const entry of meta.createdNotebookAfter) {
+      if (notebookDirectoryState(root, entry.name) !== entry.revision) throw new Error('新建笔记本内容已有后续变化，不能撤销覆盖')
+      if (entry.metadataRevision !== undefined && notebookMetadataRevision(manifest.notebooks.find((book) => book.name === entry.name)) !== entry.metadataRevision) throw new Error('新建笔记本元数据已有后续修改，不能撤销移除')
+    }
+  } else assertEmptyCreatedDirs(root, meta.createdNotebookDirs || [])
+  return { dir, meta }
+}
+
+function undoAgentRun(root, manifest, runId) {
+  const { dir, meta } = preflightUndo(root, manifest, runId)
+  const currentRules = new Map(manifest.notebooks.map((book) => [book.id, book.agentRules || '']))
+  writeJson(path.join(dir, 'meta.json'), { ...meta, status: 'undoing', undoStartedAt: nowIso() })
+  for (const change of [...(meta.notebookLifecycle || [])].reverse()) undoNotebookLifecycle(root, change)
   if (!meta.metadataOnly) {
   const snapshots = new Set(meta.files || [])
   for (const rel of listMarkdownFiles(root)) {
@@ -2995,6 +3046,8 @@ function undoAgentRun(root, manifest, runId) {
   }
   }
   manifest.notebooks = Array.isArray(meta.notebooks) ? meta.notebooks : manifest.notebooks
+  const explicitRules = new Set((meta.agentRuleEdits || []).map((edit) => edit.id))
+  for (const book of manifest.notebooks) if (currentRules.has(book.id) && !explicitRules.has(book.id)) book.agentRules = currentRules.get(book.id)
   if (Array.isArray(meta.captures)) manifest.captures = meta.captures
   if (meta.noteOrder && typeof meta.noteOrder === 'object') manifest.noteOrder = meta.noteOrder
   if (Array.isArray(meta.stickies)) manifest.stickies = meta.stickies
@@ -3045,6 +3098,7 @@ function undoAgentRun(root, manifest, runId) {
     }
   }
   if (restoreErrors.length) throw new Error(`整批撤销已恢复大部分内容，但这些文件失败：${restoreErrors.join('；')}`)
+  removeCreatedNotebookDirs(root, meta.createdNotebookDirs || [])
   if (meta.config && typeof meta.config === 'object') {
     const { mcpToken } = readConfig()
     saveConfig({ ...meta.config, ...(mcpToken ? { mcpToken } : {}) })
@@ -3054,8 +3108,8 @@ function undoAgentRun(root, manifest, runId) {
   if (typeof meta.privacyMode === 'boolean') manifest.ui = { ...(manifest.ui || {}), privacyMode: meta.privacyMode }
   for (const notebook of manifest.notebooks) fs.mkdirSync(path.join(root, notebook.name), { recursive: true })
   saveManifest(root, manifest)
-  fs.rmSync(dir, { recursive: true, force: true })
-  return { ok: true, restored: (meta.files || []).length }
+  writeJson(path.join(dir, 'meta.json'), { ...meta, status: 'undone', undoneAt: nowIso() })
+  return { ok: true, runId, status: 'undone', restored: (meta.files || []).length }
 }
 
 function pendingDir(root) {
@@ -3165,6 +3219,20 @@ function snapshotAgentBinaries(root, dir, operations) {
 
 async function applyAgentOperations(root, operations, instruction, expectedSignature = null, userConfirmed = false, guard = null) {
   operations = dedupeOperations(operations || [])
+  const removedNames = new Set()
+  for (const operation of operations) {
+    const kind = String(operation.op || '')
+    if (kind === 'deleteNotebook') { removedNames.add(String(operation.notebook || '').toLowerCase()); continue }
+    const destinations = []
+    if (['create', 'move'].includes(kind)) destinations.push(String(operation.notebook || ''))
+    if (kind === 'createNotebook') destinations.push(String(operation.name || ''))
+    if (['renameNotebook', 'updateNotebook'].includes(kind) && operation.title) destinations.push(String(operation.title))
+    if (['write', 'fileMove', 'fileCopy'].includes(kind)) {
+      const value = decodeRel(String(kind === 'write' ? operation.path || '' : operation.to || ''))
+      destinations.push((path.isAbsolute(value) ? path.relative(root, value) : value).replace(/\\/g, '/').split('/')[0])
+    }
+    if (destinations.some((name) => removedNames.has(name.toLowerCase()))) throw new Error('整本删除后不能同批重建或写入同名目录；请拆分计划、分别审阅，未执行任何改动')
+  }
   if (!userConfirmed && requiresConfirmation(root, operations)) throw new Error('这次写入需要用户确认，不能直接落盘')
   const candidate = crypto.randomUUID()
   return enqueueRootWrite(root, async () => {
@@ -3186,9 +3254,11 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
     const noteOrderBefore = JSON.parse(JSON.stringify(currentManifest.noteOrder || {}))
     const stickiesBefore = JSON.parse(JSON.stringify(currentManifest.stickies || []))
     const todoBefore = JSON.parse(JSON.stringify(readTodo(root)))
-    const metadataOnly = operations.every((op) => ['setAppearance', 'settingsUpdate'].includes(op.op))
+    const metadataOnly = operations.every((op) => ['setAppearance', 'settingsUpdate', 'createNotebook', 'setReminder', 'controlReminder'].includes(op.op))
     const snapshot = snapshotNotebook(root, candidate, notebooksBefore, noteOrderBefore, stickiesBefore, todoBefore, metadataOnly)
     const binaryFiles = snapshotAgentBinaries(root, snapshot.dir, operations)
+    const lifecycleChanges = []
+    const createdNotebookDirs = []
     const createdAppearanceFiles = []
     const appliedLocal = []
     const errorsLocal = []
@@ -3197,7 +3267,11 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
     for (const op of operations) {
       try {
         const kind = String(op.op || '')
-        if (kind === 'setAppearance') {
+        if (kind === 'createNotebook') {
+          const entry = createEmptyNotebook(root, currentManifest, op)
+          createdNotebookDirs.push(entry.name)
+          appliedLocal.push({ op: 'createNotebook', path: entry.name, notebook: entry.name, id: entry.id })
+        } else if (kind === 'setAppearance') {
           const { op: ignored, ...input } = op
           const change = applyAppearance(root, currentManifest, input)
           createdAppearanceFiles.push(...change.createdFiles)
@@ -3241,7 +3315,7 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
           appliedLocal.push({ op: 'create', path: rel })
         } else if (kind === 'rename') {
           const oldPath = decodeRel(String(op.path || ''))
-          const res = renameNoteOnDisk(root, oldPath, String(op.title || ''), false)
+          const res = renameNoteOnDisk(root, String(op.path || ''), String(op.title || ''), false)
           replaceNoteOrderPath(currentManifest, oldPath, res.path)
           syncCaptureNotePath(root, currentManifest, oldPath, res.path)
           replaceDiaryLink(root, oldPath, res.path)
@@ -3280,11 +3354,21 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
           if (typeof op.agentRules === 'string') entry.agentRules = op.agentRules
           appliedLocal.push({ op: 'updateNotebook', path: entry.name })
         } else if (kind === 'deleteNotebook') {
-          const name = deleteNotebookOp(root, currentManifest, String(op.notebook || ''))
-          appliedLocal.push({ op: 'deleteNotebook', path: name })
+          const change = trashNotebook(root, currentManifest, String(op.notebook || ''), op.expectedRevision)
+          lifecycleChanges.push({ ...change, kind: 'delete' })
+          appliedLocal.push({ op: 'deleteNotebook', path: change.name, trashId: change.trashId })
+        } else if (kind === 'restoreNotebook') {
+          const change = restoreNotebook(root, currentManifest, op.trashId, op.expectedRevision)
+          lifecycleChanges.push({ ...change, kind: change.metadataRepair ? 'repair' : 'restore' })
+          appliedLocal.push({ op: 'restoreNotebook', path: change.name, trashId: change.trashId })
         } else if (kind === 'frontmatter') {
           const rel = frontmatterOp(root, String(op.path || ''), op.set, op.unset)
           appliedLocal.push({ op: 'frontmatter', path: rel })
+        } else if (kind === 'setReminder' || kind === 'controlReminder') {
+          const change = changeReminder(readTodo(root).items, { ...op, action: kind === 'setReminder' ? 'set' : op.action }, { now: new Date(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, rearm: rearmReminder, reminderTag: REMINDER_TAG })
+          writeJson(todoPath(root), { items: change.items })
+          appliedLocal.push({ op: kind, path: change.id, id: change.id, target: change.action })
+          if (change.nextAt && ['set', 'resume'].includes(change.action)) remindersCreated.push({ id: change.id, nextAt: change.nextAt, text: change.items.find((item) => item.id === change.id).text })
         } else if (kind === 'todoAdd') {
           const text = String(op.text || '').trim()
           if (!text) throw new Error('待办内容为空')
@@ -3482,6 +3566,7 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
       }
     }
     if (errorsLocal.length && appliedLocal.length) {
+      for (const change of [...lifecycleChanges].reverse()) change.rollback()
       if (!metadataOnly) {
       const beforeFiles = new Set(snapshot.files || [])
       for (const rel of beforeFiles) {
@@ -3504,7 +3589,13 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
           }
         } catch { /* ignore */ }
       }
+      for (const entry of [...binaryFiles].reverse()) {
+        const dest = absPath(root, entry.rel)
+        if (entry.existed && entry.saved) { fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.copyFileSync(path.join(snapshot.dir, entry.saved), dest) }
+        else if (fs.existsSync(dest)) fs.unlinkSync(dest)
+      }
       removeCreatedAppearance(root, createdAppearanceFiles)
+      removeCreatedNotebookDirs(root, createdNotebookDirs)
       currentManifest.notebooks = notebooksBefore
       currentManifest.noteOrder = noteOrderBefore
       currentManifest.stickies = stickiesBefore
@@ -3531,7 +3622,13 @@ async function applyAgentOperations(root, operations, instruction, expectedSigna
     })
     writeJson(path.join(snapshot.dir, 'meta.json'), {
       id: candidate,
+      status: 'applied',
       metadataOnly,
+      createdNotebookDirs,
+      createdNotebookAfter: createdNotebookDirs.map((name) => ({ name, revision: notebookDirectoryState(root, name), metadataRevision: notebookMetadataRevision(currentManifest.notebooks.find((book) => book.name === name)) })),
+      notebookLifecycle: lifecycleChanges.map(({ kind, name, trashId }) => ({ kind, name, trashId })),
+      manualRulesAfter: manualRulesState(currentManifest),
+      agentRuleEdits: operations.filter((op) => op.op === 'updateNotebook' && Object.hasOwn(op, 'agentRules')).map((op) => { const book = currentManifest.notebooks.find((entry) => entry.name === (op.title || op.notebook)); return book ? { id: book.id, after: book.agentRules || '' } : null }).filter(Boolean),
       at: nowIso(),
       instruction,
       notebooks: notebooksBefore,
@@ -3612,6 +3709,7 @@ async function distillNotebookRules(ctx, root, { instruction = '', operations = 
     const books = [...touched]
       .map((name) => manifest.notebooks.find((item) => item.name === name))
       .filter(Boolean)
+      .filter((book) => !ops.some((op) => op.op === 'updateNotebook' && Object.hasOwn(op, 'agentRules') && [op.notebook, op.title].includes(book.name)))
     if (!books.length) return []
     const notePaths = new Set(ops.map((op) => op.path).filter(Boolean))
     const structuralOps = new Set(['create', 'rename', 'move', 'delete', 'renameNotebook', 'deleteNotebook', 'reorderNotes', 'reorderNotebooks', 'updateNotebook'])
@@ -4588,6 +4686,12 @@ async function runAgentTurnInner(ctx, root, manifest, args, job) {
 }
 
 const MCP_WRITE_TOOLS = [
+  ['set_reminder', '为已有未完成待办设置或更换结构化提醒计划。先展示日期/时区与影响并取得确认，读取list_reminders取得版本；once时间必须带偏移或Z，周期计划按明确宿主时区，不接受原始运行状态。', { id: 'string', schedule: 'object', expectedRevision: 'string' }, ['id', 'schedule', 'expectedRevision']],
+  ['control_reminder', '控制已有提醒：stop暂停不完成待办，resume恢复（过期一次性须先改未来时间），dismiss仅关当前通知，complete明确完成待办并停止提醒，remove移除提醒但保留待办。必须先确认具体动作。', { id: 'string', action: 'string', expectedRevision: 'string' }, ['id', 'action', 'expectedRevision']],
+  ['undo_operation', '撤销已执行操作。必须先get_operation展示undoImpact、确认canUndo并取得用户明确同意；输入该记录revision。执行时再次检查，后续修改/规则变化/附件冲突或中断记录会拒绝，不提供强制覆盖。', { id: 'string', expectedRevision: 'string', confirmed: 'boolean' }, ['id', 'expectedRevision', 'confirmed']],
+  ['delete_notebook', '删除整本到可恢复回收站，不永久删除。必须先调用preview_notebook_delete并向用户展示内容、附件、规则和影响，再明确确认。confirmed仅是操作意图标记，不是真人授权证明。', { notebook: 'string', expectedRevision: 'string', confirmed: 'boolean' }, ['notebook', 'expectedRevision', 'confirmed']],
+  ['restore_notebook', '从服务端完整删除记录恢复原笔记本与规则、封面、附件和顺序。仅接受trashId，不接受任意路径或调用方元数据。确认恢复影响，遇冲突不覆盖。', { trashId: 'string', expectedRevision: 'string', confirmed: 'boolean' }, ['trashId', 'expectedRevision', 'confirmed']],
+  ['create_notebook', '新建真正的空笔记本，不创建占位笔记；先展示名称、描述、关键词、Agent规则及隐私显示标记并取得确认。manualRules仅人工维护，不能设置。', { name: 'string', description: 'string', keywords: 'array', agentRules: 'string', private: 'boolean' }, ['name']],
   ['create_note', '在笔记本新建笔记', { notebook: 'string', title: 'string', body: 'string' }, ['notebook', 'title', 'body']],
   ['write_note', '写入已有笔记', { path: 'string', content: 'string' }, ['path', 'content']],
   ['rename_note', '重命名笔记', { path: 'string', title: 'string' }, ['path', 'title']],
@@ -4609,6 +4713,8 @@ const MCP_WRITE_TOOLS = [
   name, description,
   inputSchema: { type: 'object', properties: Object.fromEntries(Object.entries(props).map(([key, type]) => [key, { type }])), required, additionalProperties: false },
 }))
+MCP_WRITE_TOOLS.find((tool) => tool.name === 'control_reminder').inputSchema.properties.action.enum = ['stop', 'resume', 'dismiss', 'complete', 'remove']
+MCP_WRITE_TOOLS.find((tool) => tool.name === 'set_reminder').inputSchema.properties.schedule = { ...reminderScheduleSchema, description: 'kind:once{at带时区ISO时间,timeZone?}/interval{everySeconds正整数,timeZone?}/daily{hour,minute,timeZone}/weekly{weekday:1-7,hour,minute,timeZone}；日/周时区必须明确且匹配list_reminders中的宿主时区' }
 const appearanceInput = MCP_WRITE_TOOLS.find((tool) => tool.name === 'set_appearance').inputSchema.properties
 appearanceInput.target.enum = ['notebook', 'home', 'diary']
 appearanceInput.dataUrl.description = '最终图片的 base64 data URL；PNG/JPEG/WebP/GIF，图片最多6MiB，HTTP整包仍受4MiB传输保护，不会自动裁剪压缩'
@@ -4617,6 +4723,7 @@ appearanceInput.clear.description = 'true清除自定义图片；首页恢复内
 appearanceInput.expectedPath.description = '可选，读取时的旧图片引用（包括空字符串）；已变化时拒绝覆盖'
 MCP_WRITE_TOOLS.find((tool) => tool.name === 'update_settings').inputSchema.properties.set = { type: 'object', properties: publicSettingProperties, additionalProperties: false, minProperties: 1 }
 for (const tool of MCP_WRITE_TOOLS) {
+  if (['delete_notebook', 'restore_notebook', 'undo_operation'].includes(tool.name)) tool.annotations = { readOnlyHint: false, destructiveHint: true }
   tool.inputSchema.properties.surfaceId = { type: 'string', description: '同一事件返回的 Surface ID；后续请求持续携带，实际采用的 ID 随结果返回' }
   tool.inputSchema.properties.requestId = { type: 'string', description: '请求唯一标识，重试请求保持不变' }
   tool.inputSchema.properties.attempt = { type: 'number', description: '携带 Surface ID 时同步携带返回的执行尝试编号，旧尝试会被拒绝' }
@@ -4633,7 +4740,7 @@ function validateMcpToolArgs(name, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('参数必须是对象')
   for (const key of schema.required || []) if (!(key in args)) throw new Error(`缺少参数：${key}`)
   for (const [key, value] of Object.entries(args)) {
-    const prop = schema.properties?.[key]
+    const prop = Object.hasOwn(schema.properties || {}, key) ? schema.properties[key] : undefined
     if (!prop) throw new Error(`不支持的参数：${key}`)
     if (prop.type === 'string' && typeof value !== 'string') throw new Error(`参数 ${key} 需要字符串`)
     if (prop.type === 'boolean' && typeof value !== 'boolean') throw new Error(`参数 ${key} 需要布尔值`)
@@ -4641,10 +4748,11 @@ function validateMcpToolArgs(name, args) {
     if (prop.type === 'object' && (typeof value !== 'object' || value === null || Array.isArray(value))) throw new Error(`参数 ${key} 需要对象`)
   }
   if (name === 'update_settings') validatePublicSettings(args.set)
+  if (['delete_notebook', 'restore_notebook', 'undo_operation'].includes(name) && (args.confirmed !== true || !/^[0-9a-f]{64}$/.test(args.expectedRevision))) throw new Error('需要有效的预览版本和明确的操作确认标记；仍须先取得用户同意')
 }
 
 async function callHttpMcpTool(root, name, args = {}, ctx = null) {
-  if (!args.requestId || ['list_notebooks', 'list_notes', 'search_notes', 'read_note', 'read_todo', 'read_stickies', 'get_settings', 'get_appearance', 'get_surface', 'list_surfaces'].includes(name)) return callHttpMcpToolInner(root, name, args, ctx)
+  if (!args.requestId || ['list_notebooks', 'list_notes', 'search_notes', 'read_note', 'read_todo', 'read_stickies', 'get_settings', 'get_appearance', 'list_reminders', 'list_operations', 'get_operation', 'preview_notebook_delete', 'list_trashed_notebooks', 'get_surface', 'list_surfaces'].includes(name)) return callHttpMcpToolInner(root, name, args, ctx)
   const store = surfaceStore(root)
   const key = `mcp:${String(args.requestId)}`
   const record = store.beginRequest(key, crypto.createHash('sha256').update(JSON.stringify(canonicalValue({ name, args }))).digest('hex'))
@@ -4671,6 +4779,11 @@ async function callHttpMcpToolInner(root, name, args = {}, ctx = null) {
   const { surfaceId, requestId, attempt, ...businessArgs } = args
   if (![...mcpTools, ...MCP_WRITE_TOOLS].some((tool) => tool.name === name)) throw new Error(`未知工具：${name}`)
   validateMcpToolArgs(name, businessArgs)
+  if (['read_note', 'write_note', 'rename_note', 'move_note', 'delete_note', 'update_frontmatter'].includes(name)) {
+    const supplied = String(businessArgs.path || '')
+    if (name === 'read_note') businessArgs.path = assertPublicNotePath(root, supplied)
+    else { assertPublicNotePath(root, decodeRel(supplied)); businessArgs.path = supplied } // execution decodes once; never decode into an argument that will be decoded again
+  }
   const existing = (() => { try { return surfaceId ? store.get(surfaceId) : null } catch { return null } })()
   if (existing?.visibility !== 'removed' && ['waiting_user', 'waiting_confirmation'].includes(existing?.status)) throw new Error('该任务正在等待用户，请先读取真实回答')
   if (attempt !== undefined && existing && Number(attempt) !== existing.attempt) throw new Error('旧执行尝试已结束')
@@ -4679,16 +4792,34 @@ async function callHttpMcpToolInner(root, name, args = {}, ctx = null) {
   const card = store.create({ surfaceId, requestId, attempt, restart: existing && existing.visibility !== 'removed' && terminalEvent(existing.status),
     source: 'mcp', kind: 'mcp', state: 'running', title: continuing ? existing.title : operationTitle, body: continuing ? existing.body : '正在处理外部请求……' })
   args = businessArgs
-  const readNames = new Set(['list_notebooks', 'list_notes', 'search_notes', 'read_note', 'read_todo', 'read_stickies', 'get_settings', 'get_appearance'])
+  const readNames = new Set(['list_notebooks', 'list_notes', 'search_notes', 'read_note', 'read_todo', 'read_stickies', 'get_settings', 'get_appearance', 'list_reminders', 'list_operations', 'get_operation', 'preview_notebook_delete', 'list_trashed_notebooks'])
   if (readNames.has(name)) {
     try {
-      const result = callMcpTool(root, name, args, { store, settings: readPublicSettings(readConfig()) })
+      let undoManifest, undoSignature
+      const assessUndo = (id) => { undoManifest ||= readManifest(root); undoSignature ??= stateSignature(root, undoManifest); return preflightUndo(root, undoManifest, id, undoSignature) }
+      const result = callMcpTool(root, name, args, { store, settings: readPublicSettings(readConfig()), assessUndo, getReminders: () => ({ reminders: listReminderTasks(root), revision: reminderRevision(readTodo(root).items), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }) })
       if (!continuing) store.update(card.id, { state: 'succeeded', title: '读取完成', body: '已返回请求的数据。' }, { attempt: card.attempt })
       return { ...result, structuredContent: { surfaceId: card.id, eventId: card.eventId, attempt: card.attempt } }
     } catch (err) { store.update(card.id, { state: 'failed', title: '读取失败', body: err.message }, { attempt: card.attempt }); throw err }
   }
+  if (name === 'undo_operation') {
+    try {
+      const result = await enqueueRootWrite(root, () => {
+        store.assertRunning(card.id, card.attempt)
+        if (operationRevision(root, args.id) !== args.expectedRevision) throw new Error('操作记录版本已改变，请重新审阅')
+        return undoAgentRun(root, readManifest(root), args.id)
+      })
+      if (!continuing) store.update(card.id, { state: 'succeeded', title: '操作已撤销', body: '已按已审阅的操作记录恢复；没有强制覆盖后续修改。' }, { attempt: card.attempt })
+      return { content: [{ type: 'text', text: JSON.stringify({ ...result, surfaceId: card.id, eventId: card.eventId, attempt: card.attempt }) }], structuredContent: { surfaceId: card.id, eventId: card.eventId, attempt: card.attempt } }
+    } catch (error) { try { store.update(card.id, { state: 'failed', title: '撤销未完成', body: error.message }, { attempt: card.attempt }) } catch {} ; throw error }
+  }
   let operation = null
-  if (name === 'set_appearance') operation = { op: 'setAppearance', ...args }
+  if (name === 'set_reminder') operation = { op: 'setReminder', ...args }
+  else if (name === 'control_reminder') operation = { op: 'controlReminder', ...args }
+  else if (name === 'delete_notebook') operation = { op: 'deleteNotebook', notebook: args.notebook, expectedRevision: args.expectedRevision }
+  else if (name === 'restore_notebook') operation = { op: 'restoreNotebook', trashId: args.trashId, expectedRevision: args.expectedRevision }
+  else if (name === 'create_notebook') operation = { op: 'createNotebook', ...args }
+  else if (name === 'set_appearance') operation = { op: 'setAppearance', ...args }
   else if (name === 'update_settings') operation = { op: 'settingsUpdate', set: args.set }
   else if (name === 'create_note') operation = { op: 'create', notebook: args.notebook, title: args.title, body: args.body }
   else if (name === 'write_note') operation = { op: 'write', path: args.path, content: args.content }
@@ -4708,7 +4839,7 @@ async function callHttpMcpToolInner(root, name, args = {}, ctx = null) {
   else throw new Error(`未知工具：${name}`)
   const versionGuard = () => {
     if (!operation.path || (args.expectedMtime === undefined && args.expectedHash === undefined)) return
-    const abs = absPath(root, operation.path)
+    const abs = absPath(root, decodeRel(String(operation.path)))
     if (!fs.existsSync(abs)) throw new Error('目标笔记不存在')
     const stat = fs.statSync(abs)
     if (args.expectedMtime !== undefined && Math.abs(stat.mtimeMs - Number(args.expectedMtime)) > 1) throw new Error('笔记已被修改，请重新读取')
@@ -5334,7 +5465,7 @@ export function apply(ctx) {
       try {
         const root = rootOf()
         if (!root) throw new Error('还没有选择笔记目录')
-        if (payload.method === 'initialize') return send({ jsonrpc: '2.0', id: payload.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'suiji', version: '0.4.0', commit: pluginCommit() } } })
+        if (payload.method === 'initialize') return send({ jsonrpc: '2.0', id: payload.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'suiji', version: '0.4.1', commit: pluginCommit() } } })
         if (payload.method === 'ping') return send({ jsonrpc: '2.0', id: payload.id, result: {} })
         if (payload.method === 'tools/list') return send({ jsonrpc: '2.0', id: payload.id, result: { tools: [...mcpTools, ...MCP_WRITE_TOOLS] } })
         if (payload.method === 'tools/call') return send({ jsonrpc: '2.0', id: payload.id, result: await callHttpMcpTool(root, payload.params?.name, payload.params?.arguments || {}, ctx) })
@@ -5891,16 +6022,8 @@ async function dispatchUnlocked(ctx, op, args) {
       return { ok: true }
     }
     case 'notebook.create': {
-      const name = safeName(args.name, '')
-      if (!name) throw new Error('笔记本名不能为空')
-      const entry = ensureNotebook(root, manifest, name, {
-        description: String(args.description || ''),
-        keywords: Array.isArray(args.keywords) ? args.keywords : String(args.keywords || '').split(/[,，\s]+/).filter(Boolean),
-        agentRules: String(args.agentRules || ''),
-        manualRules: String(args.manualRules || ''),
-        private: args.private === true,
-      })
-      saveManifest(root, manifest)
+      const entry = createEmptyNotebook(root, manifest, { ...args, keywords: Array.isArray(args.keywords) ? args.keywords : String(args.keywords || '').split(/[,，\s]+/).filter(Boolean) }, true)
+      try { saveManifest(root, manifest) } catch (err) { removeCreatedNotebookDirs(root, [entry.name]); throw err }
       return { notebook: entry }
     }
     case 'notebook.update': {
@@ -5942,19 +6065,9 @@ async function dispatchUnlocked(ctx, op, args) {
       return { notebooks: manifest.notebooks }
     }
     case 'notebook.delete': {
-      const entry = manifest.notebooks.find((n) => n.name === args.name)
-      if (!entry) throw new Error('找不到笔记本')
-      const dir = notebookDir(root, entry.name)
-      if (manifest.noteOrder) delete manifest.noteOrder[entry.name]
-      if (fs.existsSync(dir)) {
-        const trash = moveToTrash(root, dir, entry.name)
-        manifest.notebooks = manifest.notebooks.filter((n) => n.name !== entry.name)
-        saveManifest(root, manifest)
-        return { trash }
-      }
-      manifest.notebooks = manifest.notebooks.filter((n) => n.name !== entry.name)
-      saveManifest(root, manifest)
-      return { trash: '' }
+      const change = trashNotebook(root, manifest, String(args.name || ''), args.expectedRevision)
+      try { saveManifest(root, manifest) } catch (error) { change.rollback(); throw error }
+      return { trash: change.trash, trashId: change.trashId }
     }
     case 'notebook.notes': {
       const name = String(args.name || '')
@@ -6596,6 +6709,13 @@ async function dispatchUnlocked(ctx, op, args) {
       return { items, remindersCreated, version: todoVersion(root) }
     }
     case 'trash.restore': {
+      const structured = findNotebookTrash(root, String(args.trash || ''))
+      if (structured) {
+        if (String(args.target || '') !== structured.name) throw new Error('完整笔记本必须恢复到原名称，不能通过任意目标路径恢复')
+        const change = restoreNotebook(root, manifest, structured.id, structured.revision)
+        try { saveManifest(root, manifest) } catch (error) { change.rollback(); throw error }
+        return { ok: true, notebook: manifest.notebooks.find((book) => book.name === change.name) }
+      }
       const trash = String(args.trash || '')
       const target = String(args.target || '')
       const absTrash = absPath(root, trash)

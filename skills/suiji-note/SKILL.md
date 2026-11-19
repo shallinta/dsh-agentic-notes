@@ -47,7 +47,9 @@ call 从 stdin 读取 `method` 和可选 `params`，自行附加共享 Token；�
 
 - 读取：`list_notebooks`、`list_notes`、`search_notes`、`read_note`、`read_todo`、`read_stickies`。
 - 笔记写入：`create_note`、`write_note`、`rename_note`、`move_note`、`delete_note`、`update_frontmatter`。
-- 笔记本：`update_notebook`、`reorder_notes`、`reorder_notebooks`。
+- 笔记本：`create_notebook`、`update_notebook`、`reorder_notes`、`reorder_notebooks`；删除恢复使用 `preview_notebook_delete`、`delete_notebook`、`list_trashed_notebooks`、`restore_notebook`。
+- 操作记录：`list_operations`、`get_operation`、`undo_operation`。
+- 提醒：`list_reminders`、`set_reminder`、`control_reminder`。
 - 待办与便笺：`todo_add` / `todo_update` / `todo_delete`、`memo_create` / `memo_update` / `memo_delete`。
 - 提示：`create_surface`、`update_surface`、`get_surface`、`list_surfaces`、`close_surface`；`notify` 是普通通知的兼容入口。
 
@@ -59,7 +61,7 @@ call 从 stdin 读取 `method` 和可选 `params`，自行附加共享 Token；�
 - `get_settings` 返回公开设置白名单、外观信息和只读libraryRoot，不返回访问凭据。`update_settings {set:{...}}` 只提交本次用户要求的变更项，先展示旧值与新值并获得确认，不把读取结果整包回写。
 - 更换模型、引擎或开启诊断会影响后续数据流与费用；缩短回收站/日志保留可能导致后续自动清理，必须特别说明。修改通知偏好不等于获得浏览器或操作系统的通知权限。
 - 根目录、Token、授权批准、账户凭据和manualRules不在允许写入范围；不能用设置工具或内部文件绕过限制。
-- 独立外观/设置操作完成后，DSH提示卡可提供「撤销整批」。MCP本身尚无专用undo工具，不得把修改Surface状态说成已经撤销数据；新改动或图片内容冲突时应停止覆盖。
+- 独立外观/设置操作完成后，DSH提示卡可提供「撤销整批」。MCP可通过get_operation/undo_operation审查并受控撤销；不得把修改Surface状态说成已经撤销数据，新改动或图片内容冲突时应停止覆盖。
 
 示例（notebook与图片路径须替换成实际已读到且用户已确认的目标）：
 
@@ -68,6 +70,32 @@ call 从 stdin 读取 `method` 和可选 `params`，自行附加共享 Token；�
 ```
 
 其他能力缺口不要通过猜测工具名、任意界面dispatch或修改插件内部元数据来补齐。每次以tools/list为准。
+
+## 笔记本生命周期、记录与提醒
+
+### 新建、删除、恢复笔记本
+
+- 新建空本直接使用 `create_notebook {name,description?,keywords?,agentRules?,private?}`，不再先建占位笔记。不能输入 manualRules；该字段只由用户在界面维护。创建不会覆盖已有同名本或目录。
+- 删除整本前，先调用 `preview_notebook_delete {notebook}`，阅读规则并向用户展示完整影响，包括笔记、附件和元数据。得到针对本次目标的明确同意后，再调用 `delete_notebook {notebook,expectedRevision,confirmed:true}`，expectedRevision 使用预览返回值。
+- confirmed=true 只是防误调用的操作意图标记，模型自己填写它不等于用户同意。版本变化要重新预览，不能自动换成新版本沿用旧确认。
+- `list_trashed_notebooks` 给出 trashId、revision 和是否仍可恢复。用户确认后使用 `restore_notebook {trashId,expectedRevision,confirmed:true}`，恢复原身份、规则、封面、顺序和目录。不要传任意路径或调用方拼造元数据；同名目标冲突、条目过期或文件变化时停止，不覆盖或合并。
+- 旧版没有完整元数据快照的目录不能声称已恢复原人工规则。标为 metadataRepair 的中断项可经用户确认后核对内容并补齐原索引，不重复移动文件。
+
+### 操作记录与受控撤销
+
+- 用 `list_operations` 查询摘要，用 `get_operation {id}` 阅读状态、canUndo、undoReason、undoImpact 和 revision。不能把记录当原始配置/备份读取入口。
+- 撤销前向用户说明真正影响：是否恢复整份 Markdown 快照、设置、目录与元数据。得到明确同意后使用 `undo_operation {id,expectedRevision,confirmed:true}`，并采用独立稳定 requestId 防止重放。
+- 执行时会重查数据、规则、附件与目录。canUndo 是读取时信息，不是权限证明；冲突时不要强制覆盖，undone 不再撤第二次，undoing/损坏/不完整状态先说明并检查，不能猜成成功或反复重放。
+- 普通数据撤销保留后来沉淀的 Agent 规则；明确改规则的记录和人工规则变化会受到保护。不要用旧快照、删除重建或恢复接口架空 manualRules。
+- 普通笔记工具只操作 Markdown 数据，不访问插件内部元数据/备份，不通过绝对路径、大小写或符号链接别名绕过。
+
+### 提醒管理
+
+- `todo_add` 新建待办；从 read_todo 取得 ID，再用 `list_reminders` 取得 revision、timeZone、完整计划及状态。不要从旧记录直接拼写 reminder.active/noticePending 等运行字段。
+- `set_reminder {id,schedule,expectedRevision}` 为已有未完成待办设置计划。一次性示例为 `{kind:"once",at:"2030-01-01T09:00:00+08:00"}`；间隔为 `{kind:"interval",everySeconds:90}`；日/周计划需 hour、minute、明确 timeZone，weekly 再给 weekday（1周一至7周日）。示例不是创建授权，必须使用用户确认的真实时间。
+- 一次性时间必须是合法未来时间并有明确偏移/Z。日/周按宿主时区运行，使用 list_reminders 的 timeZone 核对；用户意图的当地时间或时区不明确时先询问，不能静默换算到别处。
+- `control_reminder {id,action,expectedRevision}`：stop暂停不完成待办；resume恢复且不隐式重开已完成待办，过期一次性计划需先改新时间；dismiss只关当前通知不停止周期；complete才明确完成待办并停提醒；remove只移除提醒保留待办。
+- 移除后同文案的旧客户端保存不会自动复活提醒；要重新设置请明确 set_reminder。版本变化先重读，不能抹掉后台刚触发的通知。调度沿用既有后台轮询，不能承诺毫秒级准时。
 
 ## 同一事件持续携带 Surface ID
 

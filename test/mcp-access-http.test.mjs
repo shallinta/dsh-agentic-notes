@@ -222,3 +222,36 @@ test('HTTP MCP advertises and executes the appearance/settings tools without own
   const blocked = await rpc('tools/call', { name: 'update_settings', arguments: { set: { mcpToken: 'blocked' } } })
   assert.ok(blocked.error)
 })
+
+
+test('HTTP MCP exposes notebook lifecycle, records, undo, and structured reminder controls', async (t) => {
+  const f = await fixture(t), headers = { Authorization: 'Bearer isolated-test-shared-token' }
+  const rpc = async (method, params) => (await f.post('/dsh-agentic-notes/mcp', { jsonrpc: '2.0', id: 1, method, params }, headers)).data
+  const tools = (await rpc('tools/list', {})).result.tools
+  for (const name of ['create_notebook', 'preview_notebook_delete', 'delete_notebook', 'list_trashed_notebooks', 'restore_notebook', 'list_operations', 'get_operation', 'undo_operation', 'list_reminders', 'set_reminder', 'control_reminder']) assert.ok(tools.some((tool) => tool.name === name), name)
+  const call = async (name, args = {}) => {
+    const response = await rpc('tools/call', { name, arguments: args })
+    assert.equal(response.error, undefined, JSON.stringify(response.error))
+    return JSON.parse(response.result.content[0].text)
+  }
+  await call('create_notebook', { name: 'HTTP lifecycle', description: '完整路径' })
+  await call('create_note', { notebook: 'HTTP lifecycle', title: 'one', body: '正文' })
+  const preview = await call('preview_notebook_delete', { notebook: 'HTTP lifecycle' })
+  assert.equal(preview.noteCount, 1)
+  await call('delete_notebook', { notebook: 'HTTP lifecycle', expectedRevision: preview.revision, confirmed: true })
+  const [trash] = await call('list_trashed_notebooks')
+  const restored = await call('restore_notebook', { trashId: trash.trashId, expectedRevision: trash.revision, confirmed: true })
+  const operation = await call('get_operation', { id: restored.runId })
+  assert.equal(operation.canUndo, true)
+  await call('undo_operation', { id: restored.runId, expectedRevision: operation.revision, confirmed: true })
+  assert.equal((await call('get_operation', { id: restored.runId })).status, 'undone')
+  assert.ok((await call('list_operations')).some((entry) => entry.id === restored.runId))
+  await call('todo_add', { text: 'HTTP 提醒测试' })
+  const todo = await call('read_todo'), id = todo.items[0].id
+  let reminders = await call('list_reminders')
+  await call('set_reminder', { id, schedule: { kind: 'once', at: new Date(Date.now() + 3600000).toISOString() }, expectedRevision: reminders.revision })
+  reminders = await call('list_reminders')
+  assert.equal(reminders.reminders[0].active, true)
+  await call('control_reminder', { id, action: 'stop', expectedRevision: reminders.revision })
+  assert.equal((await call('read_todo')).items[0].done, false)
+})
