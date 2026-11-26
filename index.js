@@ -34,6 +34,7 @@ import { readPublicSettings, validatePublicSettings, publicSettingProperties } f
 import { previewNotebookDelete, trashNotebook, restoreNotebook, listTrashedNotebooks, findNotebookTrash, preflightNotebookUndo, undoNotebookLifecycle, notebookDirectoryState, notebookMetadataRevision, trashDeletedAt } from './notebook-trash.js'
 import { getOperation, listOperations, operationRevision } from './operation-history.js'
 import { changeReminder, reminderRevision, reminderScheduleSchema } from './reminder-management.js'
+import { ownerRequestRejection } from './route-admission.js'
 
 export const inject = ['webServer', 'connection']
 
@@ -5397,22 +5398,12 @@ function superviseTaskSurfaces() {
 }
 
 export function apply(ctx) {
-  const trusted = (req, res) => {
-    try {
-      const conn = ctx.get('connection')
-      if (!conn || typeof conn.requestRejection !== 'function') {
-        sendJson(res, 503, { ok: false, error: '信任校验不可用' })
-        return false
-      }
-      const code = conn.requestRejection(req)
-      if (code === undefined || code === null || code === false) return true
-      res.statusCode = typeof code === 'number' ? code : 403
-      res.end()
-      return false
-    } catch {
-      sendJson(res, 503, { ok: false, error: '信任校验异常' })
-      return false
-    }
+  const trusted = (req, res, peer) => {
+    const status = ownerRequestRejection(ctx, req, peer)
+    if (status === undefined) return true
+    if (status === 503) sendJson(res, 503, { ok: false, error: '信任校验不可用' })
+    else { res.statusCode = status; res.end() }
+    return false
   }
 
   ctx.effect(() => {
@@ -5451,6 +5442,7 @@ export function apply(ctx) {
   disposers.push(ctx.webServer.register({
     kind: 'exact',
     path: MCP_PATH,
+    auth: 'anonymous', // this endpoint independently validates the shared MCP Token
     handler: async (req, res) => {
       const origin = String(req.headers.origin || '')
       if (origin && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) { res.statusCode = 403; res.end('forbidden'); return }
@@ -5465,7 +5457,7 @@ export function apply(ctx) {
       try {
         const root = rootOf()
         if (!root) throw new Error('还没有选择笔记目录')
-        if (payload.method === 'initialize') return send({ jsonrpc: '2.0', id: payload.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'suiji', version: '0.4.1', commit: pluginCommit() } } })
+        if (payload.method === 'initialize') return send({ jsonrpc: '2.0', id: payload.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'suiji', version: '0.5.0', commit: pluginCommit() } } })
         if (payload.method === 'ping') return send({ jsonrpc: '2.0', id: payload.id, result: {} })
         if (payload.method === 'tools/list') return send({ jsonrpc: '2.0', id: payload.id, result: { tools: [...mcpTools, ...MCP_WRITE_TOOLS] } })
         if (payload.method === 'tools/call') return send({ jsonrpc: '2.0', id: payload.id, result: await callHttpMcpTool(root, payload.params?.name, payload.params?.arguments || {}, ctx) })
@@ -5478,8 +5470,9 @@ export function apply(ctx) {
   disposers.push(ctx.webServer.register({
     kind: 'exact',
     path: API_PATH,
-    handler: async (req, res) => {
-      if (!trusted(req, res)) return
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (!trusted(req, res, peer)) return
       try {
         if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: '只接受 POST' }); return }
         const body = JSON.parse(await readBody(req) || '{}')
@@ -5496,8 +5489,9 @@ export function apply(ctx) {
   disposers.push(ctx.webServer.register({
     kind: 'exact',
     path: IMG_PATH,
-    handler: async (req, res) => {
-      if (!trusted(req, res)) return
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (!trusted(req, res, peer)) return
       try {
         const root = rootOf()
         if (!root) { res.statusCode = 404; res.end(); return }
@@ -5520,8 +5514,9 @@ export function apply(ctx) {
   disposers.push(ctx.webServer.register({
     kind: 'exact',
     path: SOUND_PATH,
-    handler: async (req, res) => {
-      if (!trusted(req, res)) return
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (!trusted(req, res, peer)) return
       try {
         const url = new URL(req.url, 'http://localhost')
         const rel = url.searchParams.get('path') || 'default'
@@ -5581,8 +5576,9 @@ export function apply(ctx) {
   disposers.push(ctx.webServer.register({
     kind: 'exact',
     path: ASSET_PATH,
-    handler: async (req, res) => {
-      if (!trusted(req, res)) return
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (!trusted(req, res, peer)) return
       try {
         const url = new URL(req.url, 'http://localhost')
         const name = String(url.searchParams.get('name') || '')

@@ -154,8 +154,8 @@ export function registerMcpAccessRoutes(webServer, access) {
   }
   const dispose = []
   try {
-    dispose.push(webServer.register({ kind: 'exact', path: MCP_CONNECTION_PATH, handler: handler(true) }))
-    dispose.push(webServer.register({ kind: 'exact', path: MCP_ACCESS_PATH, handler: handler(false) }))
+    dispose.push(webServer.register({ kind: 'exact', path: MCP_CONNECTION_PATH, auth: 'anonymous', handler: handler(true) }))
+    dispose.push(webServer.register({ kind: 'exact', path: MCP_ACCESS_PATH, auth: 'anonymous', handler: handler(false) }))
   } catch (err) { for (const stop of dispose) stop(); throw err }
   return () => { for (const stop of dispose) stop() }
 }

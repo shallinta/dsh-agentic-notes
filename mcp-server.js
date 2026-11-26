@@ -17,7 +17,7 @@ rl.on('line', async (line) => {
   const fail = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32603, message } })}\n`)
   try {
     if (!ROOT) throw new Error('DSAN_ROOT 未设置')
-    if (request.method === 'initialize') return reply({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'suiji', version: '0.4.1', commit: pluginCommit() } })
+    if (request.method === 'initialize') return reply({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'suiji', version: '0.5.0', commit: pluginCommit() } })
     if (request.method === 'tools/list') return reply({ tools: mcpTools })
     if (request.method === 'tools/call') {
       if (!mcpTools.some((tool) => tool.name === request.params?.name)) throw new Error('stdio 仅支持读取和任务提示，写入请使用 HTTP MCP')
