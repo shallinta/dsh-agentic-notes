@@ -3,6 +3,9 @@ import { createTaskEvent, restartEvent, terminal, transitionEvent, waiting } fro
 
 const clone = (value) => JSON.parse(JSON.stringify(value))
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+const externalTask = (event) => event.source === 'mcp' && event.kind !== 'mcp-access'
+const localNotificationActions = new Set(['cancel-task', 'view-note', 'view-notebook', 'undo-run'])
+
 export const surfaceRetentionSeconds = (value) => {
   const n = Number(value)
   return Number.isFinite(n) ? Math.max(3, Math.min(600, Math.round(n))) : 60
@@ -18,6 +21,7 @@ export function createSurfaceStore({ transact, now = Date.now, id = randomUUID, 
   const envelope = (db, s) => {
     const event = db.events[s.eventId]
     return { ...clone(s), surfaceId: s.id, status: event.state, attempt: event.attempt, source: event.source,
+      ...(externalTask(event) ? { confirmationLocation: 'conversation' } : {}),
       sessionId: event.sessionId, target: clone(event.target), event: clone(event), size: db.largeSurfaceId === s.id ? 'large' : 'small' }
   }
   const requireSurface = (db, surfaceId) => {
@@ -54,10 +58,23 @@ export function createSurfaceStore({ transact, now = Date.now, id = randomUUID, 
       s.expiresAt = null
     } else if (s.expiresAt === null) s.expiresAt = at + s.remainingMs
   }
+  // External business decisions belong to the initiating conversation. This
+  // canonicalizes old persisted cards as well as new writes, so stale UI actions
+  // cannot recreate a local approval or reuse an old recorded answer.
+  const notificationOnly = (db, s) => {
+    if (!externalTask(db.events[s.eventId])) return
+    const actions = s.actions.filter((action) => localNotificationActions.has(action.type))
+    if (!same(actions, s.actions) || s.interaction || s.allowFreeText || s.response || s.draft) {
+      s.actions = actions; s.interaction = null; s.allowFreeText = false; s.response = null; s.draft = ''
+      stamp(db, s)
+    }
+    for (const [key, claim] of Object.entries(s.claims || {})) if (!localNotificationActions.has(claim.action?.type)) delete s.claims[key]
+  }
   const tick = (db) => {
     const at = now()
     for (const s of Object.values(db.surfaces)) {
       if (s.visibility === 'removed') continue
+      notificationOnly(db, s)
       // Expired hover leases do not survive disconnected windows indefinitely.
       const hoverUntil = Math.max(0, ...Object.values(s.hover || {}))
       for (const [client, until] of Object.entries(s.hover || {})) if (until <= at) delete s.hover[client]
@@ -97,6 +114,7 @@ export function createSurfaceStore({ transact, now = Date.now, id = randomUUID, 
     }
     if (patch.target !== undefined) event.target = { ...event.target, ...clone(patch.target) }
     if (patch.sessionId !== undefined) event.sessionId = String(patch.sessionId || '')
+    notificationOnly(db, s)
     const after = { title: s.title, body: s.body, actions: s.actions, allowFreeText: s.allowFreeText, interaction: s.interaction, state: event.state, phase: s.phase }
     if (!same(before, after)) {
       s.visibility = 'queued'
@@ -145,6 +163,7 @@ export function createSurfaceStore({ transact, now = Date.now, id = randomUUID, 
           remainingMs: terminal(event.state) ? surfaceRetentionSeconds(retention()) * 1000 : 0, expiresAt: null, claims: {} }
         db.events[event.id] = event
         db.surfaces[s.id] = s
+        notificationOnly(db, s)
         if (input.requestId) db.requests[input.requestId] = s.id
         if (input.size) setSize(db, s, input.size)
         timer(db, s)
@@ -211,6 +230,7 @@ export function createSurfaceStore({ transact, now = Date.now, id = randomUUID, 
     respond(surfaceId, { interactionId, optionId = '', text = '', label = '' } = {}) {
       return run((db) => {
         const s = active(db, surfaceId)
+        if (externalTask(db.events[s.eventId])) throw new Error('请在发起任务的 Agent 会话中确认')
         if (!s.interaction || s.interaction.id !== interactionId) throw new Error('问题已更新，请按当前问题回答')
         s.response = { interactionId, optionId, text: String(text), label: String(label), at: now() }
         return patchContent(db, s, { state: 'running', body: '已收到回答，等待继续处理……', actions: [{ id: 'cancel', label: '取消任务', type: 'cancel-task' }], interaction: null, allowFreeText: false }, db.events[s.eventId].attempt)

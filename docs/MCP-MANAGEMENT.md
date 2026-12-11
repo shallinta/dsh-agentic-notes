@@ -1,6 +1,6 @@
 # MCP 笔记本、操作记录与提醒管理
 
-本功能自 0.4.1 提供。以下均为 HTTP MCP 业务工具；写入前仍须由外部 Agent 展示具体影响并取得用户明确同意。持有共享 Token、创建 Surface 或填写 confirmed=true 都不能当作用户已经批准。
+本功能自 0.4.1 提供。以下均为 HTTP MCP 业务工具；写入前由外部 Agent 在当前会话展示具体影响并取得用户明确同意。持有共享 Token、创建 Surface 或填写 confirmed=true 都不能当作用户已经批准。
 
 ## 工具清单
 
@@ -19,6 +19,8 @@
 | control_reminder | id、action、expectedRevision | 区分暂停、恢复、关闭通知、完成待办与移除提醒 |
 
 通用 surfaceId、attempt、requestId 沿用原规则。同一事件复用 Surface，每个写操作单独生成 requestId，同操作重试保持不变。只读查询不因为 requestId 而缓存旧数据。
+
+外部 Surface 仅展示进度、等待状态和结果，业务提问与确认由发起任务的会话处理。waiting_user 表示等待会话回复；确认后可沿用同一 Surface 继续执行。旧客户端传入的 options/allowFreeText 兼容为通知，旧外部卡片的本地交互也会清除。随记内部确认和共享 Token 首次领取的 DSH 授权保持独立。
 
 ## 笔记本生命周期
 

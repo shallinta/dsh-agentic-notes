@@ -1,5 +1,5 @@
-// UI-only actions cross this seam. Agent/MCP tools may request a question, but
-// cannot call this controller to approve their own writes.
+// UI-only actions cross this seam. Internal tasks and credential access can
+// ask here; external business decisions stay in the initiating conversation.
 export function createSurfaceController({ store, runAction, cancelEvent }) {
   const close = async (id, explicitCancel = false, snapshot = {}) => {
     const out = explicitCancel ? store.cancel(id) : store.close(id, snapshot)

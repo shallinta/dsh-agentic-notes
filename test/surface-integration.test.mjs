@@ -203,14 +203,16 @@ test('explicit cancellation blocks a late model write', async (t) => {
 })
 
 
-test('MCP repeated question is a no-op and terminal updates clear question controls', async (t) => {
+test('legacy MCP question requests are idempotent progress-only notifications', async (t) => {
   const ctx = context(), root = await rootFor(t, ctx)
   const input = { title: '提问', body: '怎么做？', state: 'waiting_user', options: [{ id: 'a', label: 'A' }] }
   const created = await callHttpMcpTool(root, 'create_surface', input, ctx)
   const a = JSON.parse(created.content[0].text)
   const updated = await callHttpMcpTool(root, 'update_surface', { ...input, surfaceId: a.id, attempt: a.attempt }, ctx)
   const b = JSON.parse(updated.content[0].text)
-  assert.equal(a.interaction.id, b.interaction.id)
+  assert.equal(a.interaction, null)
+  assert.equal(b.interaction, null)
+  assert.equal(b.allowFreeText, false)
   assert.equal(a.sequence, b.sequence)
   await callHttpMcpTool(root, 'update_surface', { surfaceId: a.id, attempt: a.attempt, state: 'succeeded', options: [], body: '完成' }, ctx)
   assert.equal(surfaceStore(root).get(a.id).status, 'succeeded')
@@ -251,18 +253,19 @@ test('MCP size-only update preserves an internal confirmation interaction', asyn
 })
 
 
-test('MCP free-text reply does not require an internal Agent session', async (t) => {
+test('legacy MCP free-text requests show waiting progress without a local reply entry', async (t) => {
   const ctx = context(), root = await rootFor(t, ctx)
-  const made = await callHttpMcpTool(root, 'create_surface', { title: 'MCP自由回复', body: '请回复', state: 'waiting_user', allowFreeText: true, options: [] }, ctx)
+  const made = await callHttpMcpTool(root, 'create_surface', { title: 'MCP自由回复', body: '等待会话回复', state: 'waiting_user', allowFreeText: true, options: [] }, ctx)
   const card = JSON.parse(made.content[0].text)
   assert.equal(card.sessionId, '')
-  const out = await dispatch(ctx, 'surface.action', { surfaceId: card.id, actionId: 'reply', interactionId: card.interaction.id, attempt: card.attempt, text: '测试通过' })
-  assert.equal(out.ok, true)
+  assert.equal(card.allowFreeText, false)
+  assert.equal(card.interaction, null)
+  await assert.rejects(() => dispatch(ctx, 'surface.action', { surfaceId: card.id, actionId: 'reply', attempt: card.attempt, text: '不能在此回复' }), /失效|会话/)
   const observed = await callHttpMcpTool(root, 'get_surface', { surfaceId: card.id }, ctx)
-  const answered = JSON.parse(observed.content[0].text)
-  assert.equal(answered.status, 'running')
-  assert.equal(answered.response.text, '测试通过')
-  assert.equal(answered.sessionId, '')
+  const waiting = JSON.parse(observed.content[0].text)
+  assert.equal(waiting.status, 'waiting_user')
+  assert.equal(waiting.response, undefined)
+  assert.equal(waiting.confirmationLocation, 'conversation')
   assert.equal(surfaceStore(root).list().queue.length, 1)
 })
 
@@ -280,14 +283,15 @@ test('Agent result-card free-text followup still resumes its original session', 
   assert.equal(surfaceStore(root).list().queue.length, 1)
 })
 
-test('external option reply uses the same delivery path without creating an Agent session', async (t) => {
+test('legacy external options cannot create local answers or an internal Agent session', async (t) => {
   const ctx = context(), root = await rootFor(t, ctx)
-  const made = await callHttpMcpTool(root, 'create_surface', { title: '外部选项', body: '请选择', state: 'waiting_user', options: [{ id: 'yes', label: '切换正常' }] }, ctx)
+  const made = await callHttpMcpTool(root, 'create_surface', { title: '外部选项', body: '等待会话选择', state: 'waiting_user', options: [{ id: 'yes', label: '确认' }] }, ctx)
   const card = JSON.parse(made.content[0].text)
-  await dispatch(ctx, 'surface.action', { surfaceId: card.id, actionId: 'yes', interactionId: card.interaction.id, attempt: card.attempt })
+  await assert.rejects(() => dispatch(ctx, 'surface.action', { surfaceId: card.id, actionId: 'yes', attempt: card.attempt }), /失效|会话/)
   const result = surfaceStore(root).get(card.id)
-  assert.equal(result.status, 'running')
-  assert.equal(result.response.label, '切换正常')
+  assert.equal(result.status, 'waiting_user')
+  assert.equal(result.response, undefined)
+  assert.equal(result.interaction, null)
   assert.equal(result.sessionId, '')
 })
 

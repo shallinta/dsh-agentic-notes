@@ -35,7 +35,7 @@
 | 合并、拆分、纯正文复制、批量待办操作 | 可以通过读写和多次 CRUD 组合完成，不必为每种组合再加一个工具 |
 | 待办与便笺正文、颜色等已公开字段 | read_todo / read_stickies；todo_* / memo_* |
 | 日记册正文 | 可用通用 list_notes/read_note 读取，通用 Markdown 写入不等于完整快捷记录/归档业务 |
-| 同一任务的进度、问答、结果提示 | create/update/get/list/close_surface；状态展示不能冒充用户批准或未实现的业务操作 |
+| 外部任务的进度、等待与结果提示 | create/update/get/list/close_surface；业务问答与确认在发起任务的 Agent 会话完成，状态展示不代表写入授权 |
 | 已授权连接复用 | Skill 连接器自动发现、申请、领取并私密缓存同一个共享 Token；不是 MCP 管理工具，也不能自行批准申请 |
 
 ## 尚未暴露的专用业务入口

@@ -2775,6 +2775,8 @@ window.__ModuleLoader__.load({
       const pendingDraft = useRef(Promise.resolve())
       const focusRequested = useRef(false)
       const large = surface.size === 'large'
+      const externalNotification = surface.source === 'mcp' && surface.event?.kind !== 'mcp-access'
+      const visibleActions = externalNotification ? (surface.actions || []).filter((action) => ['cancel-task','view-note','view-notebook','undo-run'].includes(action.type)) : (surface.actions || [])
       const labels = { queued: '等待处理', running: '处理中', waiting_user: '等待回答', waiting_confirmation: '等待确认', succeeded: '已完成', failed: '失败', cancelled: '已取消' }
       const waiting = ['waiting_user', 'waiting_confirmation'].includes(surface.status)
       const terminal = ['succeeded', 'failed', 'cancelled'].includes(surface.status)
@@ -2824,10 +2826,10 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'dsan-surface-size', title: large ? '缩小卡片' : '放大卡片', 'aria-label': large ? '缩小卡片' : '放大卡片',
             onClick: () => present({ size: large ? 'small' : 'large' }) }, h(SurfaceSizeIcon, { large }))),
         h('div', { className: 'dsan-surface-state', 'aria-live': 'polite' },
-          !terminal && !waiting ? h('span', { className: 'dsan-spinner' }) : null, labels[surface.status] || ''),
+          !terminal && !waiting ? h('span', { className: 'dsan-spinner' }) : null, externalNotification && waiting ? '等待会话确认' : labels[surface.status] || ''),
         h('div', { className: 'dsan-surface-content' },
           h('div', { className: 'dsan-surface-body' }, surface.body),
-          large && (editing || surface.allowFreeText) ? h('textarea', {
+          !externalNotification && large && (editing || surface.allowFreeText) ? h('textarea', {
             ref: editor, className: 'dsan-surface-input', value: text, placeholder: '输入回复或补充说明', 'aria-label': '回复内容',
             onChange: (event) => draft(event.target.value),
             onKeyDown: (event) => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); act({ id: 'reply', type: 'reply' }) } },
@@ -2836,9 +2838,9 @@ window.__ModuleLoader__.load({
           feedback ? h('div', { className: 'dsan-set-hint' }, feedback) : null),
         h('div', { className: 'dsan-surface-foot' },
           h('div', { className: 'dsan-surface-actions' },
-            (surface.actions || []).map((action) => h('button', { key: action.id, type: 'button', className: 'dsan-btn small', disabled: busy,
+            visibleActions.map((action) => h('button', { key: action.id, type: 'button', className: 'dsan-btn small', disabled: busy,
               title: action.description || '', onClick: () => act(action) }, action.type === 'reply' && editing ? '发送' : action.label)),
-            waiting && surface.allowFreeText ? h('button', { type: 'button', className: 'dsan-btn small', disabled: busy || (large && !text.trim()),
+            !externalNotification && waiting && surface.allowFreeText ? h('button', { type: 'button', className: 'dsan-btn small', disabled: busy || (large && !text.trim()),
               onClick: () => {
                 if (!large) { setEditing(true); focusRequested.current = true; present({ size: 'large' }) }
                 else act({ id: 'reply', type: 'reply' })

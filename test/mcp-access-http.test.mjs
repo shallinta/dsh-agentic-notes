@@ -255,3 +255,24 @@ test('HTTP MCP exposes notebook lifecycle, records, undo, and structured reminde
   await call('control_reminder', { id, action: 'stop', expectedRevision: reminders.revision })
   assert.equal((await call('read_todo')).items[0].done, false)
 })
+
+
+test('HTTP external task confirmations stay in the calling conversation and only show progress locally', async (t) => {
+  const f = await fixture(t), headers = { Authorization: 'Bearer isolated-test-shared-token' }
+  const rpc = async (method, params) => (await f.post('/dsh-agentic-notes/mcp', { jsonrpc: '2.0', id: 1, method, params }, headers)).data
+  const schema = (await rpc('tools/list', {})).result.tools.find((tool) => tool.name === 'create_surface')
+  assert.equal(Object.hasOwn(schema.inputSchema.properties, 'options'), false)
+  assert.equal(Object.hasOwn(schema.inputSchema.properties, 'allowFreeText'), false)
+  const made = await rpc('tools/call', { name: 'create_surface', arguments: { title: 'HTTP 会话确认', body: '等待当前会话确认', state: 'waiting_user', options: [{ id: 'approve', label: '确认写入' }], allowFreeText: true } })
+  assert.equal(made.error, undefined)
+  const card = JSON.parse(made.result.content[0].text)
+  assert.equal(made.result.structuredContent.confirmationLocation, 'conversation')
+  assert.equal(card.interaction, null); assert.equal(card.allowFreeText, false)
+  assert.ok(!card.actions.some((action) => action.id === 'approve'))
+  const staleAction = await f.privateCall('surface.action', { surfaceId: card.id, actionId: 'approve', attempt: card.attempt })
+  assert.equal(staleAction.data.ok, false)
+  assert.match(staleAction.data.error, /失效|会话/)
+  const written = await rpc('tools/call', { name: 'create_note', arguments: { surfaceId: card.id, attempt: card.attempt, notebook: 'HTTP', title: '外部会话确认后写入', body: '隔离数据' } })
+  assert.equal(written.error, undefined)
+  assert.equal(JSON.parse(written.result.content[0].text).ok, true)
+})

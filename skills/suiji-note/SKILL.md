@@ -1,11 +1,11 @@
 ---
 name: suiji-note
-description: 自动发现本机随记 MCP；已有授权直接复用，无凭据时经 DSH 用户批准领取并私密缓存同一个共享 Token。写入前仍须展示具体改动并取得确认，多步任务复用 Surface。
+description: 自动发现本机随记 MCP；已有授权直接复用，无凭据时经 DSH 用户批准领取并私密缓存同一个共享 Token。写入前在当前 Agent 会话中展示具体改动并取得确认，多步任务复用 Surface。
 ---
 
 # 随记 MCP
 
-随记保存本地 Markdown 笔记，HTTP MCP 提供读写工具和任务提示。
+随记保存本地 Markdown 笔记，HTTP MCP 提供读写工具和任务提示。业务提问、方案审阅与写入确认在发起任务的 Agent 会话中完成，Surface 展示进度、等待状态和结果。
 
 ## 自动连接与工具发现
 
@@ -56,9 +56,9 @@ call 从 stdin 读取 `method` 和可选 `params`，自行附加共享 Token；�
 ## 外观与普通设置
 
 - `get_appearance` 读取首页、日记和笔记本图片引用。笔记本封面同时是该笔记本页与其笔记页的壁纸，不是两份独立设置。
-- `set_appearance` 的 `target` 为 notebook/home/diary。修改笔记本还要给 `notebook`；`dataUrl`、库内相对 `imagePath` 或 `clear:true` 三选一。先给用户预览图片、说明来源和目标，再取得明确确认。可以携带读取时的 `expectedPath` 防止覆盖别人刚改的图。
+- `set_appearance` 的 `target` 为 notebook/home/diary。修改笔记本还要给 `notebook`；`dataUrl`、库内相对 `imagePath` 或 `clear:true` 三选一。先在当前会话预览图片、说明来源和目标，再取得明确确认。可以携带读取时的 `expectedPath` 防止覆盖别人刚改的图。
 - 只接受 PNG/JPEG/WebP/GIF。图片保护上限6MiB，HTTP整体还受现有4MiB传输保护；不暗中裁剪、压缩或改写图片。避免让模型凭空生成大段base64，可用库内已有图片引用，或在用户允许后由本机脚本编码图片经stdin交给连接器。不得传任意本机绝对路径或让服务器抓远程URL。
-- `get_settings` 返回公开设置白名单、外观信息和只读libraryRoot，不返回访问凭据。`update_settings {set:{...}}` 只提交本次用户要求的变更项，先展示旧值与新值并获得确认，不把读取结果整包回写。
+- `get_settings` 返回公开设置白名单、外观信息和只读libraryRoot，不返回访问凭据。`update_settings {set:{...}}` 只提交本次用户要求的变更项，先在当前会话展示旧值与新值并获得确认，不把读取结果整包回写。
 - 更换模型、引擎或开启诊断会影响后续数据流与费用；缩短回收站/日志保留可能导致后续自动清理，必须特别说明。修改通知偏好不等于获得浏览器或操作系统的通知权限。
 - 根目录、Token、授权批准、账户凭据和manualRules不在允许写入范围；不能用设置工具或内部文件绕过限制。
 - 独立外观/设置操作完成后，DSH提示卡可提供「撤销整批」。MCP可通过get_operation/undo_operation审查并受控撤销；不得把修改Surface状态说成已经撤销数据，新改动或图片内容冲突时应停止覆盖。
@@ -76,15 +76,15 @@ call 从 stdin 读取 `method` 和可选 `params`，自行附加共享 Token；�
 ### 新建、删除、恢复笔记本
 
 - 新建空本直接使用 `create_notebook {name,description?,keywords?,agentRules?,private?}`，不再先建占位笔记。不能输入 manualRules；该字段只由用户在界面维护。创建不会覆盖已有同名本或目录。
-- 删除整本前，先调用 `preview_notebook_delete {notebook}`，阅读规则并向用户展示完整影响，包括笔记、附件和元数据。得到针对本次目标的明确同意后，再调用 `delete_notebook {notebook,expectedRevision,confirmed:true}`，expectedRevision 使用预览返回值。
+- 删除整本前，先调用 `preview_notebook_delete {notebook}`，阅读规则并向用户展示完整影响，包括笔记、附件和元数据。在当前会话得到针对本次目标的明确同意后，再调用 `delete_notebook {notebook,expectedRevision,confirmed:true}`，expectedRevision 使用预览返回值。
 - confirmed=true 只是防误调用的操作意图标记，模型自己填写它不等于用户同意。版本变化要重新预览，不能自动换成新版本沿用旧确认。
-- `list_trashed_notebooks` 给出 trashId、revision 和是否仍可恢复。用户确认后使用 `restore_notebook {trashId,expectedRevision,confirmed:true}`，恢复原身份、规则、封面、顺序和目录。不要传任意路径或调用方拼造元数据；同名目标冲突、条目过期或文件变化时停止，不覆盖或合并。
+- `list_trashed_notebooks` 给出 trashId、revision 和是否仍可恢复。用户在当前会话确认后使用 `restore_notebook {trashId,expectedRevision,confirmed:true}`，恢复原身份、规则、封面、顺序和目录。不要传任意路径或调用方拼造元数据；同名目标冲突、条目过期或文件变化时停止，不覆盖或合并。
 - 旧版没有完整元数据快照的目录不能声称已恢复原人工规则。标为 metadataRepair 的中断项可经用户确认后核对内容并补齐原索引，不重复移动文件。
 
 ### 操作记录与受控撤销
 
 - 用 `list_operations` 查询摘要，用 `get_operation {id}` 阅读状态、canUndo、undoReason、undoImpact 和 revision。不能把记录当原始配置/备份读取入口。
-- 撤销前向用户说明真正影响：是否恢复整份 Markdown 快照、设置、目录与元数据。得到明确同意后使用 `undo_operation {id,expectedRevision,confirmed:true}`，并采用独立稳定 requestId 防止重放。
+- 撤销前向用户说明真正影响：是否恢复整份 Markdown 快照、设置、目录与元数据。在当前会话得到明确同意后使用 `undo_operation {id,expectedRevision,confirmed:true}`，并采用独立稳定 requestId 防止重放。
 - 执行时会重查数据、规则、附件与目录。canUndo 是读取时信息，不是权限证明；冲突时不要强制覆盖，undone 不再撤第二次，undoing/损坏/不完整状态先说明并检查，不能猜成成功或反复重放。
 - 普通数据撤销保留后来沉淀的 Agent 规则；明确改规则的记录和人工规则变化会受到保护。不要用旧快照、删除重建或恢复接口架空 manualRules。
 - 普通笔记工具只操作 Markdown 数据，不访问插件内部元数据/备份，不通过绝对路径、大小写或符号链接别名绕过。
@@ -97,7 +97,7 @@ call 从 stdin 读取 `method` 和可选 `params`，自行附加共享 Token；�
 - `control_reminder {id,action,expectedRevision}`：stop暂停不完成待办；resume恢复且不隐式重开已完成待办，过期一次性计划需先改新时间；dismiss只关当前通知不停止周期；complete才明确完成待办并停提醒；remove只移除提醒保留待办。
 - 移除后同文案的旧客户端保存不会自动复活提醒；要重新设置请明确 set_reminder。版本变化先重读，不能抹掉后台刚触发的通知。调度沿用既有后台轮询，不能承诺毫秒级准时。
 
-## 同一事件持续携带 Surface ID
+## 同一事件持续携带 Surface ID（进度通知）
 
 **Surface 只关联提示，不授予写入权限，也不代表用户已同意。**
 
@@ -119,7 +119,7 @@ call 从 stdin 读取 `method` 和可选 `params`，自行附加共享 Token；�
 
 - **同一事件的每次业务工具请求携带 `surfaceId` 与返回的 `attempt`**；收到返回值后使用实际返回的 ID。
 - 有效 ID 复用原提示。旧提示已在终态后关闭或过期，新业务请求会返回新 ID；后续换用新 ID。
-- 用 `update_surface` 更新进展、问题或结果，并携带返回的 `attempt`。不要为每个工具调用重复创建提示。
+- 用 `update_surface` 更新进度、等待状态或结果，并携带返回的 `attempt`。需要用户决定时在当前会话提出问题，卡片可设为 `state: "waiting_user"` 展示等待状态。用户在会话确认后继续同一事件。
 - 标题用简短任务名，不加「Agent 正在执行」等固定前缀。只在实际进展变化时更新，不发相同内容的心跳。
 - 单独一次业务调用可以不提供 ID，随记会返回对应 Surface ID。
 - 多步任务最后必须明确更新为 `state: "succeeded"` 或 `state: "failed"`，并如实说明结果。工具调用结束不等于整个任务结束。
@@ -135,7 +135,7 @@ call 从 stdin 读取 `method` 和可选 `params`，自行附加共享 Token；�
     "attempt": 1,
     "notebook": "咖啡",
     "title": "手冲参数",
-    "body": "已向用户展示并得到确认的正文"
+    "body": "已在当前会话展示并得到用户确认的正文"
   }
 }
 ```
@@ -166,11 +166,11 @@ call 从 stdin 读取 `method` 和可选 `params`，自行附加共享 Token；�
 
 ## 用户选择与确认
 
-可以在同一提示上设置 `state: "waiting_user"`、`options` 和 `allowFreeText`。读取 `get_surface` 中的真实用户回答后再继续；未回答就保持等待，不按超时推断同意。
+在发起任务的 Agent 会话中展示问题、选项或完整写入方案，等待用户针对本次方案明确回答。得到确认后，先检查任务是否已取消，再更新同一 Surface 为 `running` 并调用业务工具。
 
-等待期间不要高频轮询；没有可用的等待机制时结束当前轮次，说明正在等用户，后续继续同一事件。禁止调用任何用户专用接口替自己确认。
+Surface 用于进度、等待状态和结果；`get_surface` 用于读取任务状态、取消情况和执行尝试，具体决定以当前会话的用户答复为准。等待期间保持同一 Surface，收到用户回复后继续原任务；方案变化后重新展示并确认。
 
-`close_surface` 在执行中仅暂时隐藏提示；下一次有效内容更新会重新显示。等待回答时关闭表示放弃任务。终态提示关闭后退出队列。卡片状态由宿主统一维护。
+`close_surface` 在执行中暂时隐藏提示；等待会话确认时关闭表示放弃任务，后续停止写入。终态提示关闭后退出队列。首次取得共享 Token 的连接授权仍按「自动连接与工具发现」流程办理。
 
 ## 写入前：阅读规则、展示改动、取得确认
 
@@ -179,11 +179,11 @@ MCP 写工具直接修改文件，不会替调用方自动完成审查和确认�
 1. 先读取目标笔记当前内容、相关标题和受影响的待办或便笺。
 2. 从 `list_notebooks` 读取目标笔记本的 `manualRules` 与 `agentRules` 并遵守。冲突时 **manualRules 优先**。
 3. **禁止修改 manualRules**，也禁止通过改写其他内容绕过它；`agentRules` 可以按规则维护。
-4. 展示操作、目标、正文预览及影响范围，删除、移动、重命名或覆盖正文要单独说明。
-5. 等待用户针对本次方案明确同意。沉默、只说「先看看」、或对其他方案的历史确认，都不算本次授权。方案改变后重新确认。
+4. 在当前会话展示操作、目标、正文预览及影响范围，删除、移动、重命名或覆盖正文要单独说明。
+5. 等待用户在当前会话针对本次方案明确同意。沉默、只说「先看看」、或对其他方案的历史确认，都不算本次授权。方案改变后重新确认。
 6. 确认后才执行写工具，最后报告实际结果。失败时说明原因，不能声称成功。
 
-可以通过对话或真实用户回答完成确认；显示通知、读取数据、持有 Surface ID 都不等于确认。
+业务确认以当前 Agent 会话中的明确用户答复为准；显示通知、读取数据、持有 Surface ID 都不等于确认。
 
 ## 安全
 

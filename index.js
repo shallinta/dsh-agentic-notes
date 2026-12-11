@@ -4724,6 +4724,7 @@ appearanceInput.clear.description = 'true清除自定义图片；首页恢复内
 appearanceInput.expectedPath.description = '可选，读取时的旧图片引用（包括空字符串）；已变化时拒绝覆盖'
 MCP_WRITE_TOOLS.find((tool) => tool.name === 'update_settings').inputSchema.properties.set = { type: 'object', properties: publicSettingProperties, additionalProperties: false, minProperties: 1 }
 for (const tool of MCP_WRITE_TOOLS) {
+  tool.description += ' 具体改动的展示与确认在当前 Agent 会话中完成。'
   if (['delete_notebook', 'restore_notebook', 'undo_operation'].includes(tool.name)) tool.annotations = { readOnlyHint: false, destructiveHint: true }
   tool.inputSchema.properties.surfaceId = { type: 'string', description: '同一事件返回的 Surface ID；后续请求持续携带，实际采用的 ID 随结果返回' }
   tool.inputSchema.properties.requestId = { type: 'string', description: '请求唯一标识，重试请求保持不变' }
@@ -4786,7 +4787,8 @@ async function callHttpMcpToolInner(root, name, args = {}, ctx = null) {
     else { assertPublicNotePath(root, decodeRel(supplied)); businessArgs.path = supplied } // execution decodes once; never decode into an argument that will be decoded again
   }
   const existing = (() => { try { return surfaceId ? store.get(surfaceId) : null } catch { return null } })()
-  if (existing?.visibility !== 'removed' && ['waiting_user', 'waiting_confirmation'].includes(existing?.status)) throw new Error('该任务正在等待用户，请先读取真实回答')
+  if (existing?.visibility !== 'removed' && ['waiting_user', 'waiting_confirmation'].includes(existing?.status) && existing?.source !== 'mcp') throw new Error('该任务正在等待用户，请先读取真实回答')
+  if (existing?.source === 'mcp' && existing?.status === 'cancelled') throw new Error('任务已取消，不能继续写入；新任务需先明确创建新的执行尝试')
   if (attempt !== undefined && existing && Number(attempt) !== existing.attempt) throw new Error('旧执行尝试已结束')
   const continuing = existing && existing.visibility !== 'removed' && !terminalEvent(existing.status)
   const operationTitle = name === 'set_appearance' ? '更新外观' : name === 'update_settings' ? '更新设置' : name === 'get_settings' ? '读取设置' : name === 'get_appearance' ? '读取外观' : '处理笔记'
